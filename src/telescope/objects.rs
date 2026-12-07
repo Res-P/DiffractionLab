@@ -240,19 +240,19 @@ pub fn generate_resolution_target(size: usize) -> RgbImageData {
 
 /// Load the real Jupiter image (`jupiter.png`), centered and cropped flush to the planet limbs.
 pub fn generate_jupiter_preset(size: usize) -> RgbImageData {
-    const BYTES: &[u8] = include_bytes!("../../jupiter.png");
+    const BYTES: &[u8] = include_bytes!("../../resources/jupiter.png");
     RgbImageData::from_bytes_cropped_square(BYTES, size).unwrap_or_else(|_| generate_bright_disk(size))
 }
 
 /// Load the real Mars image (`mars.png`), centered and cropped flush to the planet limbs.
 pub fn generate_mars_preset(size: usize) -> RgbImageData {
-    const BYTES: &[u8] = include_bytes!("../../mars.png");
+    const BYTES: &[u8] = include_bytes!("../../resources/mars.png");
     RgbImageData::from_bytes_cropped_square(BYTES, size).unwrap_or_else(|_| generate_bright_disk(size))
 }
 
 /// Load the real Moon image (`moon.png`), centered and cropped flush to the lunar disk.
 pub fn generate_moon_preset(size: usize) -> RgbImageData {
-    const BYTES: &[u8] = include_bytes!("../../moon.png");
+    const BYTES: &[u8] = include_bytes!("../../resources/moon.png");
     RgbImageData::from_bytes_cropped_square(BYTES, size).unwrap_or_else(|_| generate_bright_disk(size))
 }
 
