@@ -1,0 +1,204 @@
+const TWO_PI: f32 = 6.283185307179586;
+
+const FLAG_CLEAR: u32 = 1u;
+const FLAG_FINALIZE: u32 = 2u;
+
+struct Complex {
+    re: f32,
+    im: f32,
+}
+
+struct GpuQuadNode {
+    r_hi: f32,
+    r_lo: f32,
+    weight_re: f32,
+    weight_im: f32,
+}
+
+struct RingsXzUniforms {
+    x_min: vec2<f32>,
+    dx: vec2<f32>,
+    z_min: vec2<f32>,
+    dz: vec2<f32>,
+    inv_lambda: vec2<f32>,
+    lambda: f32,
+    k: f32,
+    nx: u32,
+    nz: u32,
+    chunk_start: u32,
+    chunk_count: u32,
+    flags: u32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
+}
+
+@group(0) @binding(0) var<uniform> params: RingsXzUniforms;
+@group(0) @binding(1) var<storage, read> nodes: array<GpuQuadNode>;
+@group(0) @binding(2) var<storage, read_write> output: array<Complex>;
+
+fn quick_two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    let e = b - (s - a);
+    return vec2<f32>(s, e);
+}
+
+fn two_sum(a: f32, b: f32) -> vec2<f32> {
+    let s = a + b;
+    let v = s - a;
+    let e = (a - (s - v)) + (b - v);
+    return vec2<f32>(s, e);
+}
+
+fn two_prod(a: f32, b: f32) -> vec2<f32> {
+    let p = a * b;
+    let e = fma(a, b, -p);
+    return vec2<f32>(p, e);
+}
+
+fn df64_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let s = two_sum(a.x, b.x);
+    let t = two_sum(a.y, b.y);
+    let c = vec2<f32>(s.x, s.y + t.x);
+    let v = quick_two_sum(c.x, c.y);
+    return quick_two_sum(v.x, v.y + t.y);
+}
+
+fn df64_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    return df64_add(a, vec2<f32>(-b.x, -b.y));
+}
+
+fn df64_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let p = two_prod(a.x, b.x);
+    let e = p.y + a.x * b.y + a.y * b.x;
+    return quick_two_sum(p.x, e);
+}
+
+fn df64_div(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let q1 = a.x / b.x;
+    let r = df64_sub(a, df64_mul(vec2<f32>(q1, 0.0), b));
+    let q2 = r.x / b.x;
+    let r2 = df64_sub(r, df64_mul(vec2<f32>(q2, 0.0), b));
+    let q3 = r2.x / b.x;
+    return df64_add(quick_two_sum(q1, q2), vec2<f32>(q3, 0.0));
+}
+
+fn df64_sqrt(a: vec2<f32>) -> vec2<f32> {
+    if (a.x <= 0.0) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let x = sqrt(a.x);
+    let x_sq = two_prod(x, x);
+    let diff = df64_sub(a, x_sq);
+    let dx = (diff.x + diff.y) / (2.0 * x);
+    return quick_two_sum(x, dx);
+}
+
+fn df64_fract_phase(delta_r_df: vec2<f32>, inv_lambda_df: vec2<f32>) -> f32 {
+    let waves = df64_mul(delta_r_df, inv_lambda_df);
+    let f_hi = waves.x - floor(waves.x);
+    let f_lo = waves.y - trunc(waves.y);
+    let frac = fract(f_hi + f_lo);
+    return TWO_PI * frac;
+}
+
+fn bessel_j0_df64(dr_amp_df: vec2<f32>, inv_lambda_df: vec2<f32>) -> f32 {
+    let u = TWO_PI * abs(dr_amp_df.x * inv_lambda_df.x);
+    if (u <= 3.0) {
+        let y = u / 3.0;
+        let t = y * y;
+        return 1.0 + t * (
+            -2.2499997 + t * (
+                1.2656208 + t * (
+                    -0.3163866 + t * (
+                        0.0444479 + t * (-0.0039444 + 0.0002100 * t)
+                    )
+                )
+            )
+        );
+    } else {
+        let y = 3.0 / u;
+        let f0 = 0.79788456 + y * (
+            -0.00000077 + y * (
+                -0.00552740 + y * (
+                    -0.00009512 + y * (
+                        0.00137237 + y * (-0.00072805 + 0.00014476 * y)
+                    )
+                )
+            )
+        );
+        let t0 = -0.78539816 + y * (
+            -0.04166397 + y * (
+                -0.00003954 + y * (
+                    0.00262573 + y * (
+                        -0.00054125 + y * (-0.00029333 + 0.00013558 * y)
+                    )
+                )
+            )
+        );
+        let phase_u = df64_fract_phase(dr_amp_df, inv_lambda_df);
+        return f0 * cos(phase_u + t0) / sqrt(u);
+    }
+}
+
+@compute @workgroup_size(16, 16, 1)
+fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    if (gid.x >= params.nx || gid.y >= params.nz) {
+        return;
+    }
+
+    let x_df = df64_add(params.x_min, df64_mul(params.dx, vec2<f32>(f32(gid.x), 0.0)));
+    let rho_df = select(x_df, vec2<f32>(-x_df.x, -x_df.y), x_df.x < 0.0);
+
+    let z_raw_df = df64_add(params.z_min, df64_mul(params.dz, vec2<f32>(f32(gid.y), 0.0)));
+    let z_df = select(z_raw_df, vec2<f32>(1e-6, 0.0), z_raw_df.x < 1e-6);
+    let z_sq_df = df64_mul(z_df, z_df);
+
+    let idx = gid.y * params.nx + gid.x;
+    var acc_re: f32 = 0.0;
+    var acc_im: f32 = 0.0;
+    if ((params.flags & FLAG_CLEAR) == 0u) {
+        let prev = output[idx];
+        acc_re = prev.re;
+        acc_im = prev.im;
+    }
+
+    let end_idx = params.chunk_start + params.chunk_count;
+    for (var q: u32 = params.chunk_start; q < end_idx; q = q + 1u) {
+        let node = nodes[q];
+        let r_df = vec2<f32>(node.r_hi, node.r_lo);
+        let r_minus = df64_sub(r_df, rho_df);
+        let r_minus_sq = df64_mul(r_minus, r_minus);
+        let rm_df = df64_sqrt(df64_add(r_minus_sq, z_sq_df));
+        let drm_df = df64_div(r_minus_sq, df64_add(rm_df, z_df));
+
+        let r_plus = df64_add(r_df, rho_df);
+        let r_plus_sq = df64_mul(r_plus, r_plus);
+        let rp_df = df64_sqrt(df64_add(r_plus_sq, z_sq_df));
+        let drp_df = df64_div(r_plus_sq, df64_add(rp_df, z_df));
+
+        let dr_avg_df = df64_mul(df64_add(drp_df, drm_df), vec2<f32>(0.5, 0.0));
+        let phase = df64_fract_phase(dr_avg_df, params.inv_lambda);
+
+        let r_avg_df = df64_mul(df64_add(rp_df, rm_df), vec2<f32>(0.5, 0.0));
+        let r_avg = max(r_avg_df.x, 1e-9);
+        let dr_amp_df = df64_div(df64_mul(r_df, rho_df), r_avg_df);
+        let j0 = bessel_j0_df64(dr_amp_df, params.inv_lambda);
+        let scale = j0 / (r_avg * r_avg);
+
+        let c = cos(phase) * scale;
+        let s = sin(phase) * scale;
+        acc_re = acc_re + (node.weight_re * c - node.weight_im * s);
+        acc_im = acc_im + (node.weight_re * s + node.weight_im * c);
+    }
+
+    if ((params.flags & FLAG_FINALIZE) != 0u) {
+        let pf = TWO_PI * z_df.x / params.lambda;
+        let out_re = acc_im * pf;
+        let out_im = -acc_re * pf;
+        acc_re = out_re;
+        acc_im = out_im;
+    }
+
+    output[idx] = Complex(acc_re, acc_im);
+}

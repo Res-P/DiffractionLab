@@ -1,0 +1,18 @@
+[package]
+name = "diffraction_lab_rust"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+eframe = { version = "0.38", features = ["wgpu"] }
+egui = "0.38"
+wgpu = "30.0"
+bytemuck = { version = "1.25", features = ["derive"] }
+rayon = "1.12"
+log = "0.4"
+env_logger = "0.11"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+rfd = "0.18"
+
+[profile.dev.package."*"]
+opt-level = 2
