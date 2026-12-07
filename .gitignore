@@ -1,6 +1,9 @@
 # Cargo build artifacts
 /target
 
+# Internal docs
+/docs/
+
 # Logs and temporary files
 *.log
 *.tmp
