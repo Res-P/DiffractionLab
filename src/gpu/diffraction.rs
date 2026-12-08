@@ -424,8 +424,12 @@ impl GpuDiffractionEngine {
         })
         .map_err(|_| GpuError::NoAdapter)?;
 
-        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-            .map_err(GpuError::RequestDevice)?;
+        let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            required_limits: wgpu::Limits::downlevel_defaults()
+                .using_resolution(adapter.limits()),
+            ..Default::default()
+        }))
+        .map_err(GpuError::RequestDevice)?;
 
         Ok(Self::new(Arc::new(device), Arc::new(queue)))
     }
