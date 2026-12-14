@@ -12,6 +12,7 @@ use crate::core::lens::{
 };
 
 use super::colormap::{format_angle, format_length, phase_to_rgb};
+use super::viewport::nice_scale_length;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DesignerElementKind {
@@ -87,6 +88,8 @@ pub struct LensDesignerState {
     preview_pan_m: [f64; 2],
     rings_preview_key: u64,
     rings_preview_tex: Option<TextureHandle>,
+    pinhole_preview_key: u64,
+    pinhole_preview_tex: Option<TextureHandle>,
     cached_pinhole_key: u64,
     cached_pinhole_indices: Vec<usize>,
     cached_pinhole_total_vis: usize,
@@ -128,6 +131,8 @@ impl Default for LensDesignerState {
             preview_pan_m: [0.0, 0.0],
             rings_preview_key: 0,
             rings_preview_tex: None,
+            pinhole_preview_key: 0,
+            pinhole_preview_tex: None,
             cached_pinhole_key: 0,
             cached_pinhole_indices: Vec::new(),
             cached_pinhole_total_vis: 0,
@@ -152,14 +157,8 @@ impl LensDesignerState {
         }
     }
 
-    /// Validate zone/hole budgets and rebuild the active `Lens` if within safe limits.
-    pub fn try_rebuild_lens(&mut self) -> bool {
-        let diameter = self.diameter_mm.max(0.05) * 1e-3;
-        let focal_length = self.focal_length_mm.max(0.1) * 1e-3;
-        let lambda_0 = self.lambda_0_nm.clamp(10.0, 2000.0) * 1e-9;
-        let conjugate = self.current_conjugate();
-
-        let apodization = match self.apod_kind {
+    fn build_apodization(&self) -> Apodization {
+        match self.apod_kind {
             ApodizationKind::Flat => Apodization::Flat,
             ApodizationKind::EdgeTaper => Apodization::EdgeTaper {
                 alpha: self.edge_alpha.max(0.1),
@@ -168,7 +167,35 @@ impl LensDesignerState {
                 sigma: self.gauss_sigma_mm.max(0.01) * 1e-3,
             },
             ApodizationKind::Cosine => Apodization::Cosine,
-        };
+        }
+    }
+
+    fn build_photon_sieve_config(&self, diameter: f64, focal_length: f64, lambda_0: f64, conjugate: Conjugate) -> PhotonSieveConfig {
+        PhotonSieveConfig {
+            diameter,
+            focal_length,
+            lambda_0,
+            d_over_w: self.d_over_w.clamp(0.1, 4.0),
+            polarity: self.polarity,
+            include_center: self.include_center,
+            apodization: self.build_apodization(),
+            k_sep: self.k_sep.max(1.05),
+            count_factor: self.count_factor.clamp(0.05, 1.0),
+            angular_distribution: self.angular_dist,
+            seed: self.seed,
+            conjugate,
+            max_hole_diameter: self
+                .cap_hole_diameter
+                .then(|| self.max_hole_diameter_um.max(0.5) * 1e-6),
+        }
+    }
+
+    /// Validate zone/hole budgets and rebuild the active `Lens` if within safe limits.
+    pub fn try_rebuild_lens(&mut self) -> bool {
+        let diameter = self.diameter_mm.max(0.05) * 1e-3;
+        let focal_length = self.focal_length_mm.max(0.1) * 1e-3;
+        let lambda_0 = self.lambda_0_nm.clamp(10.0, 2000.0) * 1e-9;
+        let conjugate = self.current_conjugate();
 
         if matches!(
             self.kind,
@@ -186,23 +213,7 @@ impl LensDesignerState {
         }
 
         if self.kind == DesignerElementKind::PhotonSieve {
-            let cfg = PhotonSieveConfig {
-                diameter,
-                focal_length,
-                lambda_0,
-                d_over_w: self.d_over_w.clamp(0.1, 4.0),
-                polarity: self.polarity,
-                include_center: self.include_center,
-                apodization,
-                k_sep: self.k_sep.max(1.05),
-                count_factor: self.count_factor.clamp(0.05, 1.0),
-                angular_distribution: self.angular_dist,
-                seed: self.seed,
-                conjugate,
-                max_hole_diameter: self
-                    .cap_hole_diameter
-                    .then(|| self.max_hole_diameter_um.max(0.5) * 1e-6),
-            };
+            let cfg = self.build_photon_sieve_config(diameter, focal_length, lambda_0, conjugate);
             let est_holes = estimate_photon_sieve_holes(&cfg);
             if est_holes > MAX_SAFE_PINHOLES {
                 self.design_warning = Some(format!(
@@ -223,17 +234,6 @@ impl LensDesignerState {
         let lambda_0 = self.lambda_0_nm.clamp(10.0, 2000.0) * 1e-9;
         let conjugate = self.current_conjugate();
 
-        let apodization = match self.apod_kind {
-            ApodizationKind::Flat => Apodization::Flat,
-            ApodizationKind::EdgeTaper => Apodization::EdgeTaper {
-                alpha: self.edge_alpha.max(0.1),
-            },
-            ApodizationKind::Gaussian => Apodization::Gaussian {
-                sigma: self.gauss_sigma_mm.max(0.01) * 1e-3,
-            },
-            ApodizationKind::Cosine => Apodization::Cosine,
-        };
-
         self.lens = match self.kind {
             DesignerElementKind::AmplitudeFzp => Lens::amplitude_fzp(AmplitudeFzpConfig {
                 diameter,
@@ -249,23 +249,9 @@ impl LensDesignerState {
                 levels: self.phase_levels.max(2),
                 conjugate,
             }),
-            DesignerElementKind::PhotonSieve => Lens::photon_sieve(PhotonSieveConfig {
-                diameter,
-                focal_length,
-                lambda_0,
-                d_over_w: self.d_over_w.clamp(0.1, 4.0),
-                polarity: self.polarity,
-                include_center: self.include_center,
-                apodization,
-                k_sep: self.k_sep.max(1.05),
-                count_factor: self.count_factor.clamp(0.05, 1.0),
-                angular_distribution: self.angular_dist,
-                seed: self.seed,
-                conjugate,
-                max_hole_diameter: self
-                    .cap_hole_diameter
-                    .then(|| self.max_hole_diameter_um.max(0.5) * 1e-6),
-            }),
+            DesignerElementKind::PhotonSieve => {
+                Lens::photon_sieve(self.build_photon_sieve_config(diameter, focal_length, lambda_0, conjugate))
+            }
             DesignerElementKind::Circle => Lens::circle(diameter, lambda_0),
             DesignerElementKind::Rect => Lens::rect(
                 self.rect_wx_mm.max(0.05) * 1e-3,
@@ -283,6 +269,14 @@ impl LensDesignerState {
             self.focal_length_mm = f0 * 1e3;
         }
         self.lambda_0_nm = lens.lambda_0 * 1e9;
+        self.finite_conjugate = false;
+        self.design_warning = None;
+        self.params_dirty = false;
+        self.preview_zoom = 1.0;
+        self.preview_pan_m = [0.0, 0.0];
+        self.rings_preview_key = 0;
+        self.pinhole_preview_key = 0;
+        self.cached_pinhole_key = 0;
         self.kind = match lens.kind {
             LensKind::AmplitudeFzp => DesignerElementKind::AmplitudeFzp,
             LensKind::PhaseFzp { levels } => {
@@ -700,24 +694,38 @@ impl LensDesignerState {
                     ui.label("Кэш геометрии (.dlens)");
                     ui.add(egui::TextEdit::singleline(&mut self.dlens_path).desired_width(f32::INFINITY));
                     ui.horizontal(|ui| {
-                        if ui.button("Сохранить .dlens").on_hover_text("Экспортировать сгенерированную геометрию линзы в бинарный файл .dlens").clicked() {
-                            match self.lens.save_dlens(&self.dlens_path) {
+                        if ui.button("Сохранить…").on_hover_text("Экспортировать геометрию линзы в .dlens через системный диалог").clicked()
+                            && let Some(mut path) = rfd::FileDialog::new()
+                                .add_filter("DiffractionLab Lens", &["dlens"])
+                                .set_file_name("lens.dlens")
+                                .save_file()
+                        {
+                            if path.extension().is_none() {
+                                path.set_extension("dlens");
+                            }
+                            let path_str = path.display().to_string();
+                            match self.lens.save_dlens(&path) {
                                 Ok(()) => {
-                                    self.io_status =
-                                        Some((true, format!("Сохранено: {}", self.dlens_path)));
+                                    self.dlens_path = path_str.clone();
+                                    self.io_status = Some((true, format!("Сохранено: {path_str}")));
                                 }
                                 Err(e) => {
                                     self.io_status = Some((false, format!("Ошибка: {e}")));
                                 }
                             }
                         }
-                        if ui.button("Загрузить .dlens").on_hover_text("Загрузить сохранённую геометрию линзы из файла .dlens").clicked() {
-                            match Lens::load_dlens(&self.dlens_path) {
+                        if ui.button("Загрузить…").on_hover_text("Загрузить сохранённую геометрию линзы из файла .dlens").clicked()
+                            && let Some(path) = rfd::FileDialog::new()
+                                .add_filter("DiffractionLab Lens", &["dlens"])
+                                .pick_file()
+                        {
+                            let path_str = path.display().to_string();
+                            match Lens::load_dlens(&path) {
                                 Ok(loaded) => {
+                                    self.dlens_path = path_str.clone();
                                     self.sync_params_from_loaded(loaded);
                                     changed = true;
-                                    self.io_status =
-                                        Some((true, format!("Загружено: {}", self.dlens_path)));
+                                    self.io_status = Some((true, format!("Загружено: {path_str}")));
                                 }
                                 Err(e) => {
                                     self.io_status = Some((false, format!("Ошибка: {e}")));
@@ -797,18 +805,21 @@ impl LensDesignerState {
         let vis_y_min = self.preview_pan_m[1] - (0.5 * rect.height() / scale) as f64;
         let vis_y_max = self.preview_pan_m[1] + (0.5 * rect.height() / scale) as f64;
 
-        // Outer lens boundary
-        painter.circle_stroke(
-            center,
-            px_radius,
-            Stroke::new(1.5, Color32::from_rgb(90, 110, 140)),
-        );
+        // Outer lens boundary (Rings draws its own border over the opaque texture)
+        if !matches!(&self.lens.geometry, LensGeometry::Rings(_)) {
+            painter.circle_stroke(
+                center,
+                px_radius,
+                Stroke::new(1.5, Color32::from_rgb(90, 110, 140)),
+            );
+        }
 
+        let ppp = ui.ctx().pixels_per_point().max(1.0);
         let mut note = String::new();
         match &self.lens.geometry {
             LensGeometry::Rings(rings) => {
-                let tex_w = (rect.width().round() as usize).clamp(64, 1024);
-                let tex_h = (rect.height().round() as usize).clamp(64, 1024);
+                let tex_w = ((rect.width() * ppp).round() as usize).clamp(256, 1024);
+                let tex_h = ((rect.height() * ppp).round() as usize).clamp(256, 1024);
                 let mut h = DefaultHasher::new();
                 self.lens_version.hash(&mut h);
                 self.preview_zoom.to_bits().hash(&mut h);
@@ -912,15 +923,61 @@ impl LensDesignerState {
                     );
                 }
 
-                let fill = Color32::from_rgba_unmultiplied(130, 215, 255, 215);
-                for &idx in &self.cached_pinhole_indices {
-                    let hole = &holes[idx];
-                    let pos = Pos2::new(
-                        center.x + (hole.x as f32) * scale,
-                        center.y - (hole.y as f32) * scale,
+                if self.cached_pinhole_indices.len() >= 1000 {
+                    let tex_w = ((rect.width() * ppp).round() as usize).clamp(256, 1024);
+                    let tex_h = ((rect.height() * ppp).round() as usize).clamp(256, 1024);
+                    let mut pkey_h = DefaultHasher::new();
+                    key.hash(&mut pkey_h);
+                    tex_w.hash(&mut pkey_h);
+                    tex_h.hash(&mut pkey_h);
+                    let pkey = pkey_h.finish().max(1);
+                    if self.pinhole_preview_tex.is_none() || self.pinhole_preview_key != pkey {
+                        let img = rasterize_pinholes_image(
+                            holes,
+                            &self.cached_pinhole_indices,
+                            self.preview_pan_m[0],
+                            self.preview_pan_m[1],
+                            rect.width() as f64 / (scale as f64),
+                            rect.height() as f64 / (scale as f64),
+                            tex_w,
+                            tex_h,
+                        );
+                        match &mut self.pinhole_preview_tex {
+                            Some(tex) => tex.set(img, TextureOptions::LINEAR),
+                            None => {
+                                self.pinhole_preview_tex = Some(ui.ctx().load_texture(
+                                    "designer_pinholes_preview",
+                                    img,
+                                    TextureOptions::LINEAR,
+                                ));
+                            }
+                        }
+                        self.pinhole_preview_key = pkey;
+                    }
+                    if let Some(tex) = &self.pinhole_preview_tex {
+                        painter.image(
+                            tex.id(),
+                            rect,
+                            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                            Color32::WHITE,
+                        );
+                    }
+                    painter.circle_stroke(
+                        center,
+                        px_radius,
+                        Stroke::new(1.5, Color32::from_rgb(90, 110, 140)),
                     );
-                    let r_px = ((hole.radius as f32) * scale).max(0.9);
-                    painter.circle_filled(pos, r_px, fill);
+                } else {
+                    let fill = Color32::from_rgba_unmultiplied(130, 215, 255, 215);
+                    for &idx in &self.cached_pinhole_indices {
+                        let hole = &holes[idx];
+                        let pos = Pos2::new(
+                            center.x + (hole.x as f32) * scale,
+                            center.y - (hole.y as f32) * scale,
+                        );
+                        let r_px = ((hole.radius as f32) * scale).max(0.9);
+                        painter.circle_filled(pos, r_px, fill);
+                    }
                 }
                 if self.cached_pinhole_total_vis > max_draw
                     || self.cached_pinhole_total_vis < holes.len()
@@ -1006,10 +1063,7 @@ impl LensDesignerState {
         // Scale bar in bottom-left
         let target_bar_m = (rect.width() / scale) as f64 * 0.18;
         if target_bar_m > 0.0 && target_bar_m.is_finite() {
-            let exp = target_bar_m.log10().floor();
-            let base = 10.0_f64.powf(exp);
-            let frac = target_bar_m / base;
-            let bar_m = base * if frac >= 5.0 { 5.0 } else if frac >= 2.0 { 2.0 } else { 1.0 };
+            let bar_m = nice_scale_length(target_bar_m);
             let bar_px = (bar_m as f32) * scale;
             if bar_px >= 12.0 && bar_px <= rect.width() * 0.45 {
                 let start_x = rect.left() + 16.0;
@@ -1035,6 +1089,58 @@ impl LensDesignerState {
             }
         }
     }
+}
+
+/// Rasterize visible pinholes into a crisp `ColorImage` so huge photon sieves don't re-tessellate
+/// tens of thousands of vector circles on CPU every frame.
+#[allow(clippy::too_many_arguments)]
+fn rasterize_pinholes_image(
+    holes: &[crate::core::lens::Pinhole],
+    indices: &[usize],
+    pan_x: f64,
+    pan_y: f64,
+    vis_w_m: f64,
+    vis_h_m: f64,
+    tex_w: usize,
+    tex_h: usize,
+) -> ColorImage {
+    let mut pixels = vec![Color32::TRANSPARENT; tex_w * tex_h];
+    if tex_w == 0 || tex_h == 0 || vis_w_m <= 0.0 || vis_h_m <= 0.0 {
+        return ColorImage::filled([1, 1], Color32::TRANSPARENT);
+    }
+    let x_min = pan_x - 0.5 * vis_w_m;
+    let y_max = pan_y + 0.5 * vis_h_m;
+    let px_per_m_x = (tex_w as f64) / vis_w_m;
+    let px_per_m_y = (tex_h as f64) / vis_h_m;
+    let fill = Color32::from_rgba_unmultiplied(130, 215, 255, 220);
+
+    for &idx in indices {
+        let h = &holes[idx];
+        let cx = (h.x - x_min) * px_per_m_x;
+        let cy = (y_max - h.y) * px_per_m_y;
+        let rx = (h.radius * px_per_m_x).max(0.8);
+        let ry = (h.radius * px_per_m_y).max(0.8);
+        let r_sq_inv_x = 1.0 / (rx * rx);
+        let r_sq_inv_y = 1.0 / (ry * ry);
+
+        let ix0 = ((cx - rx - 0.5).floor() as isize).max(0) as usize;
+        let ix1 = ((cx + rx + 0.5).ceil() as isize).min((tex_w - 1) as isize) as usize;
+        let iy0 = ((cy - ry - 0.5).floor() as isize).max(0) as usize;
+        let iy1 = ((cy + ry + 0.5).ceil() as isize).min((tex_h - 1) as isize) as usize;
+
+        for iy in iy0..=iy1 {
+            let dy = (iy as f64 + 0.5) - cy;
+            let dy_norm = dy * dy * r_sq_inv_y;
+            let row = iy * tex_w;
+            for ix in ix0..=ix1 {
+                let dx = (ix as f64 + 0.5) - cx;
+                if dx * dx * r_sq_inv_x + dy_norm <= 1.0 {
+                    pixels[row + ix] = fill;
+                }
+            }
+        }
+    }
+    ColorImage::new([tex_w, tex_h], pixels)
 }
 
 /// Moire-free analytical radial-coverage rasterizer for concentric rings / zone plates.

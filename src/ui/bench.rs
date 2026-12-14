@@ -11,7 +11,7 @@ use crate::core::cpu_ref::{
 };
 use crate::core::fft::{
     apply_circular_aperture_2d, build_aperture_grid_2d, compute_asm_spectrum,
-    fresnel_osa_propagate_x_line_general, fresnel_osa_propagate_xy_general,
+    fresnel_osa_propagate_x_line_prepared, fresnel_osa_propagate_xy_general, prepare_osa_stage1,
     propagate_asm_from_spectrum, resample_asm_field_to_grid, select_osa_stage1_grid,
 };
 use crate::core::lens::{Lens, LensGeometry, LensKind, apply_central_stop_to_rings};
@@ -466,14 +466,7 @@ impl OpticalBenchState {
     }
 
     pub fn schematic_info(&self, lens: &Lens) -> SchematicBenchInfo {
-        let lens_kind_label = match lens.kind {
-            LensKind::AmplitudeFzp => "Амплитудная ЗПФ",
-            LensKind::PhaseFzp { .. } => "Фазовая ЗПФ",
-            LensKind::PhotonSieve => "Фотонное сито",
-            LensKind::Circle => "Круглая апертура",
-            LensKind::Rect => "Прямоугольная апертура",
-            LensKind::IdealLens => "Идеальная линза",
-        };
+        let lens_kind_label = lens.kind.label();
         let mask = self.current_mask();
         SchematicBenchInfo {
             lens_kind_label,
@@ -602,10 +595,13 @@ impl OpticalBenchState {
             .as_ref()
             .is_some_and(|m| !m.is_axisymmetric());
         let non_paraxial = self.paraxial_shift_if_supported(lens, self.z_mm.max(0.1) * 1e-3).is_none();
+        let tilted_in_xz = self.plane_mode == PlaneMode::Xz
+            && self.source_kind == SourceKind::Plane
+            && (self.theta_x_mrad.abs() > 1e-9 || self.theta_y_mrad.abs() > 1e-9);
         matches!(
             lens.geometry,
             LensGeometry::Rings(_) | LensGeometry::IdealLens { .. }
-        ) && (non_axi_mask || non_paraxial)
+        ) && (non_axi_mask || non_paraxial || tilted_in_xz)
     }
 
     fn ensure_l2_cache(&mut self, engine: &GpuDiffractionEngine, lens: &Lens, lens_version: u64) {
@@ -819,7 +815,6 @@ impl OpticalBenchState {
     ) {
         let mut h = DefaultHasher::new();
         self.cached_l2_key.hash(&mut h);
-        z_ref.to_bits().hash(&mut h);
         let qkey = h.finish().max(1);
 
         let valid = self.cached_quad_nodes.as_ref().is_some_and(|c| {
@@ -955,23 +950,51 @@ impl OpticalBenchState {
             } else {
                 (z_max - z_min) / ((nz_out - 1) as f64)
             };
+            let prepared = prepare_osa_stage1(
+                &tight.field,
+                tight.k_s1,
+                tight.dx_s1,
+                tight.r_osa,
+                d_foc,
+                lambda,
+            );
             let cols: Vec<Vec<Complex64>> = (0..nz_out)
                 .into_par_iter()
                 .map(|iz| {
                     let z = z_min + (iz as f64) * dz_step;
-                    let dz = (z - tight.z_osa).max(1e-5);
-                    fresnel_osa_propagate_x_line_general(
-                        &tight.field,
-                        tight.k_s1,
-                        tight.dx_s1,
-                        tight.r_osa,
-                        d_foc,
-                        lambda,
-                        dz,
-                        phys_x_min,
-                        phys_x_max,
-                        nx_out,
-                    )
+                    let dz = z - tight.z_osa;
+                    if dz.abs() < 2e-4 {
+                        let k_s1 = tight.k_s1;
+                        let cy = k_s1 / 2;
+                        let dx_out = if nx_out <= 1 {
+                            0.0
+                        } else {
+                            (phys_x_max - phys_x_min) / ((nx_out - 1) as f64)
+                        };
+                        (0..nx_out)
+                            .map(|ix| {
+                                let x = phys_x_min + (ix as f64) * dx_out;
+                                if x.abs() > tight.r_osa {
+                                    return Complex64::ZERO;
+                                }
+                                let fx = (x + tight.r_osa) / tight.dx_s1;
+                                let x0 = (fx.floor() as usize).min(k_s1.saturating_sub(1));
+                                let x1 = (x0 + 1).min(k_s1.saturating_sub(1));
+                                let t = (fx - (x0 as f64)).clamp(0.0, 1.0);
+                                tight.field[cy * k_s1 + x0].scale(1.0 - t)
+                                    + tight.field[cy * k_s1 + x1].scale(t)
+                            })
+                            .collect()
+                    } else {
+                        fresnel_osa_propagate_x_line_prepared(
+                            &prepared,
+                            lambda,
+                            dz,
+                            phys_x_min,
+                            phys_x_max,
+                            nx_out,
+                        )
+                    }
                 })
                 .collect();
             let mut data_h = Vec::with_capacity(nz_out * nx_out);
@@ -1363,7 +1386,7 @@ impl OpticalBenchState {
 
                 if self.cached_pinholes.is_some() {
                     if let Some((z_osa, r_osa, _)) =
-                        self.osa_params(lens).filter(|&(z_osa, _, _)| z_min > z_osa + 1e-6)
+                        self.osa_params(lens).filter(|&(z_osa, _, _)| z_max > z_osa + 1e-6)
                     {
                         let f_eff = self.effective_focal_at_lambda(lens).or(lens.focal_length);
                         let d_foc = f_eff
@@ -1896,13 +1919,19 @@ impl OpticalBenchState {
                     // --- Wavelength ---
                     ui.horizontal(|ui| {
                         ui.label("λ (нм):");
-                        interaction_happened |= ui
+                        let lambda_changed = ui
                             .add(
                                 egui::Slider::new(&mut self.lambda_nm, 10.0..=1500.0)
                                     .logarithmic(true),
                             )
                             .on_hover_text("Длина волны наблюдения (от 10 нм рентген/EUV до 1500 нм ИК)")
                             .changed();
+                        if lambda_changed {
+                            interaction_happened = true;
+                            if self.palette == Palette::Wavelength {
+                                self.texture_dirty = true;
+                            }
+                        }
                         if ui
                             .button("= λ0")
                             .on_hover_text("Установить длину волны равной расчётной λ0 линзы")
@@ -1910,6 +1939,9 @@ impl OpticalBenchState {
                         {
                             self.lambda_nm = lens.lambda_0 * 1e9;
                             interaction_happened = true;
+                            if self.palette == Palette::Wavelength {
+                                self.texture_dirty = true;
+                            }
                         }
                     });
 
@@ -2080,10 +2112,18 @@ impl OpticalBenchState {
                         if self.plane_mode == PlaneMode::Xy {
                             ui.horizontal(|ui| {
                                 ui.label("Центр x, y (мм):");
-                                ui.add(egui::DragValue::new(&mut self.fixed_center_x_mm).speed(0.02))
-                                    .on_hover_text("Координата X центра кадра");
-                                ui.add(egui::DragValue::new(&mut self.fixed_center_y_mm).speed(0.02))
-                                    .on_hover_text("Координата Y центра кадра");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.fixed_center_x_mm)
+                                        .speed(0.02)
+                                        .range(-10_000.0..=10_000.0),
+                                )
+                                .on_hover_text("Координата X центра кадра");
+                                ui.add(
+                                    egui::DragValue::new(&mut self.fixed_center_y_mm)
+                                        .speed(0.02)
+                                        .range(-10_000.0..=10_000.0),
+                                )
+                                .on_hover_text("Координата Y центра кадра");
                             });
                             ui.horizontal(|ui| {
                                 ui.label("Окно W×H (мм):");
@@ -2445,6 +2485,9 @@ impl OpticalBenchState {
                     );
                     let t_gpu = Instant::now();
                     self.trigger_render(engine, lens, false, res, res, bounds);
+                    if self.last_error.is_some() {
+                        self.last_interaction = None;
+                    }
                     if self.active_job.is_none() && gpu_load_limit_pct < 100 {
                         let cooldown = compute_gpu_cooldown(t_gpu.elapsed(), gpu_load_limit_pct);
                         self.next_gpu_allowed_at = Some(Instant::now() + cooldown);
@@ -2564,7 +2607,7 @@ impl OpticalBenchState {
             && let Some(buf) = &self.field_buffer
         {
             self.texture_dirty = false;
-            let max_tex = (engine.device().limits().max_texture_dimension_2d as usize).max(2048);
+            let max_tex = (engine.device().limits().max_texture_dimension_2d as usize).min(4096);
             let image = if buf.width <= max_tex && buf.height <= max_tex {
                 field_to_color_image(
                     buf.width,
@@ -2691,14 +2734,17 @@ fn transpose_xz_to_horiz(
     let total = nx * nz;
     let mut out_d = vec![Complex64::ZERO; total];
     let mut out_i = vec![0.0_f64; total];
-    for iz in 0..nz {
-        for ix in 0..nx {
-            let src = iz * nx + ix;
-            let dst = ix * nz + iz;
-            out_d[dst] = data[src];
-            out_i[dst] = intensity[src];
-        }
-    }
+    out_d
+        .par_chunks_mut(nz)
+        .zip(out_i.par_chunks_mut(nz))
+        .enumerate()
+        .for_each(|(ix, (d_row, i_row))| {
+            for iz in 0..nz {
+                let src = iz * nx + ix;
+                d_row[iz] = data[src];
+                i_row[iz] = intensity[src];
+            }
+        });
     (out_d, out_i)
 }
 
@@ -2710,23 +2756,24 @@ fn downsample_2x2(
 ) -> (Vec<Complex64>, Vec<f64>) {
     let raw_w = out_w * 2;
     let total = out_w * out_h;
-    let mut data = Vec::with_capacity(total);
-    let mut intensity = Vec::with_capacity(total);
-    for iy in 0..out_h {
-        let r0 = (2 * iy) * raw_w;
-        let r1 = (2 * iy + 1) * raw_w;
-        for ix in 0..out_w {
-            let x0 = 2 * ix;
-            let u00 = raw[r0 + x0];
-            let u10 = raw[r0 + x0 + 1];
-            let u01 = raw[r1 + x0];
-            let u11 = raw[r1 + x0 + 1];
-            data.push((u00 + u10 + u01 + u11).scale(0.25));
-            intensity.push(
-                0.25 * (u00.norm_sqr() + u10.norm_sqr() + u01.norm_sqr() + u11.norm_sqr()),
-            );
-        }
-    }
+    let mut data = vec![Complex64::ZERO; total];
+    let mut intensity = vec![0.0_f64; total];
+    data.par_chunks_mut(out_w)
+        .zip(intensity.par_chunks_mut(out_w))
+        .enumerate()
+        .for_each(|(iy, (d_row, i_row))| {
+            let r0 = (2 * iy) * raw_w;
+            let r1 = (2 * iy + 1) * raw_w;
+            for ix in 0..out_w {
+                let x0 = 2 * ix;
+                let u00 = raw[r0 + x0];
+                let u10 = raw[r0 + x0 + 1];
+                let u01 = raw[r1 + x0];
+                let u11 = raw[r1 + x0 + 1];
+                d_row[ix] = (u00 + u10 + u01 + u11).scale(0.25);
+                i_row[ix] = 0.25 * (u00.norm_sqr() + u10.norm_sqr() + u01.norm_sqr() + u11.norm_sqr());
+            }
+        });
     (data, intensity)
 }
 
@@ -2780,47 +2827,44 @@ pub fn expand_1d_profile_to_2d_aa(
         catmull_rom_complex(profile[i0], profile[i1], profile[i2], profile[i3], t)
     };
 
-    let pairs: Vec<(Complex64, f64)> = (0..total)
-        .into_par_iter()
-        .map(|idx| {
-            let ix = idx % grid.nx;
-            let iy = idx / grid.nx;
-            let cx = grid.x_min + (ix as f64) * dx - shift_x;
+    let mut data = vec![Complex64::ZERO; total];
+    let mut intensity = vec![0.0_f64; total];
+    data.par_chunks_mut(grid.nx)
+        .zip(intensity.par_chunks_mut(grid.nx))
+        .enumerate()
+        .for_each(|(iy, (d_row, i_row))| {
             let cy = grid.y_min + (iy as f64) * dy - shift_y;
-            let rho = cx.hypot(cy);
-            let u_center = sample_field(rho);
+            for ix in 0..grid.nx {
+                let cx = grid.x_min + (ix as f64) * dx - shift_x;
+                let rho = cx.hypot(cy);
+                let u_center = sample_field(rho);
 
-            let intens = if !anti_aliasing {
-                u_center.norm_sqr()
-            } else if r_foot > 1.2 * dr_table {
-                let r_lo = (rho - r_foot).max(0.0);
-                let r_hi = (rho + r_foot).min(rho_max);
-                let k_lo = ((r_lo * scale).floor() as usize).min(n - 1);
-                let k_hi = ((r_hi * scale).ceil() as usize).min(n - 1);
-                let count = (k_hi - k_lo + 1) as f64;
-                (prefix[k_hi + 1] - prefix[k_lo]) / count
-            } else {
-                let offsets = [-0.25, 0.25];
-                let mut sum = 0.0;
-                for ox in offsets {
-                    for oy in offsets {
-                        let r_sub = (cx + ox * dx).hypot(cy + oy * dy);
-                        sum += sample_field(r_sub).norm_sqr();
+                let intens = if !anti_aliasing {
+                    u_center.norm_sqr()
+                } else if r_foot > 1.2 * dr_table {
+                    let r_lo = (rho - r_foot).max(0.0);
+                    let r_hi = (rho + r_foot).min(rho_max);
+                    let k_lo = ((r_lo * scale).floor() as usize).min(n - 1);
+                    let k_hi = ((r_hi * scale).ceil() as usize).min(n - 1);
+                    let count = (k_hi - k_lo + 1) as f64;
+                    (prefix[k_hi + 1] - prefix[k_lo]) / count
+                } else {
+                    let offsets = [-0.25, 0.25];
+                    let mut sum = 0.0;
+                    for ox in offsets {
+                        for oy in offsets {
+                            let r_sub = (cx + ox * dx).hypot(cy + oy * dy);
+                            sum += sample_field(r_sub).norm_sqr();
+                        }
                     }
-                }
-                0.25 * sum
-            };
+                    0.25 * sum
+                };
 
-            (u_center, intens)
-        })
-        .collect();
+                d_row[ix] = u_center;
+                i_row[ix] = intens;
+            }
+        });
 
-    let mut data = Vec::with_capacity(total);
-    let mut intensity = Vec::with_capacity(total);
-    for (u, i) in pairs {
-        data.push(u);
-        intensity.push(i);
-    }
     (data, intensity)
 }
 

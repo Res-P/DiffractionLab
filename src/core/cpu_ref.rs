@@ -74,17 +74,19 @@ pub fn propagate_pinholes_point_jinc(
     y: f64,
     z: f64,
 ) -> Complex64 {
+    let z_eff = z.abs().max(1e-6);
     let k = 2.0 * PI / lambda;
     let mut sum = Complex64::ZERO;
 
     for w in weights {
         let dx = x - w.x;
         let dy = y - w.y;
-        let (r_j, dr_j) = delta_r(dx * dx + dy * dy, z);
-        let qx = k * (dx / r_j - w.alpha);
-        let qy = k * (dy / r_j - w.beta);
-        let u_j = w.radius * qx.hypot(qy);
-        let factor = jinc(u_j) / (r_j * r_j);
+        let (r_j, dr_j) = delta_r(dx * dx + dy * dy, z_eff);
+        let inv_r = 1.0 / r_j.max(1e-9);
+        let qx = k * (dx * inv_r - w.alpha);
+        let qy = k * (dy * inv_r - w.beta);
+        let u_j = w.radius * (qx * qx + qy * qy).sqrt();
+        let factor = jinc(u_j) * inv_r * inv_r;
         sum += w.weight * Complex64::cis(k * dr_j).scale(factor);
     }
 
@@ -102,21 +104,29 @@ fn integrate_large_pinhole(
     y: f64,
     z: f64,
 ) -> Complex64 {
+    let z_eff = z.abs().max(1e-6);
     let k = 2.0 * PI / lambda;
     let a = pinhole.radius;
     let t = pinhole.transmittance(lambda, lambda_0);
 
     // Estimate radial and angular phase variation across the hole
-    let nf = (a * a) / (lambda * z);
+    let nf = (a * a) / (lambda * z_eff);
     let d_center = (x - pinhole.x).hypot(y - pinhole.y);
-    let r_center = (d_center * d_center + z * z).sqrt();
+    let r_center = (d_center * d_center + z_eff * z_eff).sqrt();
     let u_max = k * a * d_center / r_center;
 
-    let n_r = ((4.0 * nf).ceil() as usize).max(2);
-    let n_phi = ((4.0 * (u_max / PI).max(1.0)).ceil() as usize).max(16);
+    let n_r = ((4.0 * nf).ceil() as usize).clamp(2, 256);
+    let n_phi = ((4.0 * (u_max / PI).max(1.0)).ceil() as usize).clamp(16, 2048);
 
     let dr = a / (n_r as f64);
     let dphi = 2.0 * PI / (n_phi as f64);
+    let cos_sin_phi: Vec<(f64, f64)> = (0..n_phi)
+        .map(|ip| {
+            let phi = ((ip as f64) + 0.5) * dphi;
+            let (s, c) = phi.sin_cos();
+            (c, s)
+        })
+        .collect();
 
     let mut integral = Complex64::ZERO;
     for ir in 0..n_r {
@@ -124,16 +134,15 @@ fn integrate_large_pinhole(
         let r1 = r0 + dr;
         integral += gl8_integrate_complex(r0, r1, |r| {
             let mut ring_sum = Complex64::ZERO;
-            for ip in 0..n_phi {
-                let phi = ((ip as f64) + 0.5) * dphi;
-                let (sin_p, cos_p) = phi.sin_cos();
+            for &(cos_p, sin_p) in &cos_sin_phi {
                 let xi = pinhole.x + r * cos_p;
                 let eta = pinhole.y + r * sin_p;
                 let dx = x - xi;
                 let dy = y - eta;
-                let (r_pt, dr_pt) = delta_r(dx * dx + dy * dy, z);
+                let (r_pt, dr_pt) = delta_r(dx * dx + dy * dy, z_eff);
+                let inv_r = 1.0 / r_pt.max(1e-9);
                 let u_inc = source.evaluate(xi, eta, lambda).field;
-                ring_sum += u_inc * Complex64::cis(k * dr_pt).scale(1.0 / (r_pt * r_pt));
+                ring_sum += u_inc * Complex64::cis(k * dr_pt).scale(inv_r * inv_r);
             }
             ring_sum.scale(r * dphi)
         });
@@ -155,22 +164,29 @@ pub fn propagate_pinholes_point(
     y: f64,
     z: f64,
 ) -> Complex64 {
+    assert_eq!(
+        pinholes.len(),
+        weights.len(),
+        "pinholes and weights slices must have equal length"
+    );
+    let z_eff = z.abs().max(1e-6);
     let k = 2.0 * PI / lambda;
     let mut sum = Complex64::ZERO;
 
     for (p, w) in pinholes.iter().zip(weights.iter()) {
-        let nf = (p.radius * p.radius) / (lambda * z);
+        let nf = (p.radius * p.radius) / (lambda * z_eff);
         if nf <= 0.1 {
             let dx = x - w.x;
             let dy = y - w.y;
-            let (r_j, dr_j) = delta_r(dx * dx + dy * dy, z);
-            let qx = k * (dx / r_j - w.alpha);
-            let qy = k * (dy / r_j - w.beta);
-            let u_j = w.radius * qx.hypot(qy);
-            let factor = jinc(u_j) / (r_j * r_j);
+            let (r_j, dr_j) = delta_r(dx * dx + dy * dy, z_eff);
+            let inv_r = 1.0 / r_j.max(1e-9);
+            let qx = k * (dx * inv_r - w.alpha);
+            let qy = k * (dy * inv_r - w.beta);
+            let u_j = w.radius * (qx * qx + qy * qy).sqrt();
+            let factor = jinc(u_j) * inv_r * inv_r;
             sum += w.weight * Complex64::cis(k * dr_j).scale(factor);
         } else {
-            sum += integrate_large_pinhole(p, lambda, lambda_0, source, x, y, z);
+            sum += integrate_large_pinhole(p, lambda, lambda_0, source, x, y, z_eff);
         }
     }
 
@@ -214,21 +230,63 @@ fn adaptive_radial_subintervals(
     ((total_osc / (1.5 * PI)).ceil() as usize).max(1)
 }
 
-/// Estimate phase variation of an axisymmetric source across `[r_in, r_out]`.
+/// Estimate phase variation of a source across `[r_in, r_out]` (including tilt/off-axis slope).
 #[inline]
 fn source_radial_phase_change(source: &Source, r_in: f64, r_out: f64, k: f64) -> f64 {
+    let dr_width = (r_out - r_in).abs();
     match *source {
-        Source::Plane { .. } => 0.0,
-        Source::Spherical { z_s, .. } => {
+        Source::Plane {
+            theta_x, theta_y, ..
+        } => {
+            let s_tilt = theta_x.sin().hypot(theta_y.sin());
+            k * s_tilt * dr_width
+        }
+        Source::Spherical {
+            x_s, y_s, z_s, ..
+        } => {
             let s_in = (r_in * r_in + z_s * z_s).sqrt();
             let s_out = (r_out * r_out + z_s * z_s).sqrt();
-            k * (s_out - s_in).abs()
+            let s_off = x_s.hypot(y_s) / z_s.abs().max(1e-12);
+            k * ((s_out - s_in).abs() + s_off * dr_width)
         }
-        Source::Gaussian { waist, z_0, .. } => {
+        Source::Gaussian {
+            waist,
+            z_0,
+            x_s,
+            y_s,
+            ..
+        } => {
             let lambda = 2.0 * PI / k;
-            let z_r = PI * waist * waist / lambda;
+            let w_eff = waist.max(1e-12);
+            let z_r = (PI * w_eff * w_eff / lambda).max(1e-18);
             let inv_rc = z_0 / (z_0 * z_0 + z_r * z_r);
-            (0.5 * k * inv_rc.abs() * (r_out * r_out - r_in * r_in)).abs()
+            let s_off = x_s.hypot(y_s) * inv_rc.abs();
+            (0.5 * k * inv_rc.abs() * (r_out * r_out - r_in * r_in)).abs() + k * s_off * dr_width
+        }
+    }
+}
+
+#[inline]
+fn source_transverse_slope(source: &Source, k: f64) -> f64 {
+    match *source {
+        Source::Plane {
+            theta_x, theta_y, ..
+        } => theta_x.sin().hypot(theta_y.sin()),
+        Source::Spherical {
+            x_s, y_s, z_s, ..
+        } => x_s.hypot(y_s) / z_s.abs().max(1e-12),
+        Source::Gaussian {
+            waist,
+            z_0,
+            x_s,
+            y_s,
+            ..
+        } => {
+            let lambda = 2.0 * PI / k;
+            let w_eff = waist.max(1e-12);
+            let z_r = (PI * w_eff * w_eff / lambda).max(1e-18);
+            let inv_rc = z_0 / (z_0 * z_0 + z_r * z_r);
+            x_s.hypot(y_s) * inv_rc.abs()
         }
     }
 }
@@ -259,16 +317,17 @@ pub fn propagate_rings_1d_point(
             let a = ring.r_in + (s as f64) * dr;
             let b = a + dr;
             ring_integral += gl8_integrate_complex(a, b, |r| {
-                let (r_minus, dr_minus) = delta_r((r - rho) * (r - rho), z_eff);
-                let (r_plus, dr_plus) = delta_r((r + rho) * (r + rho), z_eff);
-                let dr_avg = 0.5 * (dr_plus + dr_minus);
-                let r_avg = (0.5 * (r_plus + r_minus)).max(1e-9);
-                let u_inc = source.evaluate(r, 0.0, lambda).field;
-                let j0 = if rho == 0.0 {
-                    1.0
+                let (dr_avg, r_avg, j0) = if rho == 0.0 {
+                    let (r_val, dr_val) = delta_r(r * r, z_eff);
+                    (dr_val, r_val.max(1e-9), 1.0)
                 } else {
-                    bessel_j0(k * (r * rho / r_avg))
+                    let (r_minus, dr_minus) = delta_r((r - rho) * (r - rho), z_eff);
+                    let (r_plus, dr_plus) = delta_r((r + rho) * (r + rho), z_eff);
+                    let dr_avg = 0.5 * (dr_plus + dr_minus);
+                    let r_avg = (0.5 * (r_plus + r_minus)).max(1e-9);
+                    (dr_avg, r_avg, bessel_j0(k * (r * rho / r_avg)))
                 };
+                let u_inc = source.evaluate(r, 0.0, lambda).field;
                 u_inc * Complex64::cis(k * dr_avg).scale(j0 * r / (r_avg * r_avg))
             });
         }
@@ -315,17 +374,18 @@ pub fn propagate_ideal_lens_1d_point(
         let a = (s as f64) * dr;
         let b = a + dr;
         integral += gl8_integrate_complex(a, b, |r| {
-            let (r_minus, dr_minus) = delta_r((r - rho) * (r - rho), z_eff);
-            let (r_plus, dr_plus) = delta_r((r + rho) * (r + rho), z_eff);
-            let dr_avg = 0.5 * (dr_plus + dr_minus);
-            let r_avg = (0.5 * (r_plus + r_minus)).max(1e-9);
+            let (dr_avg, r_avg, j0) = if rho == 0.0 {
+                let (r_val, dr_val) = delta_r(r * r, z_eff);
+                (dr_val, r_val.max(1e-9), 1.0)
+            } else {
+                let (r_minus, dr_minus) = delta_r((r - rho) * (r - rho), z_eff);
+                let (r_plus, dr_plus) = delta_r((r + rho) * (r + rho), z_eff);
+                let dr_avg = 0.5 * (dr_plus + dr_minus);
+                let r_avg = (0.5 * (r_plus + r_minus)).max(1e-9);
+                (dr_avg, r_avg, bessel_j0(k * (r * rho / r_avg)))
+            };
             let (_, dr_lens) = delta_r(r * r, focal_length);
             let u_inc = source.evaluate(r, 0.0, lambda).field;
-            let j0 = if rho == 0.0 {
-                1.0
-            } else {
-                bessel_j0(k * (r * rho / r_avg))
-            };
             u_inc * Complex64::cis(k * (dr_avg - dr_lens)).scale(j0 * r / (r_avg * r_avg))
         });
     }
@@ -343,8 +403,11 @@ pub fn propagate_rings_2d_point(
     y: f64,
     z: f64,
 ) -> Complex64 {
+    let z_eff = z.abs().max(1e-6);
     let k = 2.0 * PI / lambda;
     let rho = x.hypot(y);
+    let s_tilt = source_transverse_slope(source, k);
+    let slope_bound = (rho / z_eff).min(1.0) + s_tilt.min(1.0);
     let mut total = Complex64::ZERO;
 
     for ring in rings {
@@ -352,11 +415,17 @@ pub fn propagate_rings_2d_point(
             continue;
         }
         let extra = source_radial_phase_change(source, ring.r_in, ring.r_out, k);
-        let n_sub = adaptive_radial_subintervals(ring.r_in, ring.r_out, rho, z, k, extra);
-        let r_mid = 0.5 * (ring.r_in + ring.r_out);
-        let n_phi = ((4.0 * k * r_mid * (rho / z.max(1e-12)).min(1.0) / PI).ceil() as usize).max(32);
+        let n_sub = adaptive_radial_subintervals(ring.r_in, ring.r_out, rho, z_eff, k, extra);
+        let n_phi = ((4.0 * k * ring.r_out * slope_bound / PI).ceil() as usize).clamp(32, 4096);
         let dr = (ring.r_out - ring.r_in) / (n_sub as f64);
         let dphi = 2.0 * PI / (n_phi as f64);
+        let cos_sin_phi: Vec<(f64, f64)> = (0..n_phi)
+            .map(|ip| {
+                let phi = ((ip as f64) + 0.5) * dphi;
+                let (s, c) = phi.sin_cos();
+                (c, s)
+            })
+            .collect();
 
         let mut ring_integral = Complex64::ZERO;
         for s in 0..n_sub {
@@ -364,16 +433,15 @@ pub fn propagate_rings_2d_point(
             let b = a + dr;
             ring_integral += gl8_integrate_complex(a, b, |r| {
                 let mut phi_sum = Complex64::ZERO;
-                for ip in 0..n_phi {
-                    let phi = ((ip as f64) + 0.5) * dphi;
-                    let (sin_p, cos_p) = phi.sin_cos();
+                for &(cos_p, sin_p) in &cos_sin_phi {
                     let xi = r * cos_p;
                     let eta = r * sin_p;
                     let dx = x - xi;
                     let dy = y - eta;
-                    let (r_pt, dr_pt) = delta_r(dx * dx + dy * dy, z);
+                    let (r_pt, dr_pt) = delta_r(dx * dx + dy * dy, z_eff);
+                    let inv_r = 1.0 / r_pt.max(1e-9);
                     let u_inc = source.evaluate(xi, eta, lambda).field;
-                    phi_sum += u_inc * Complex64::cis(k * dr_pt).scale(1.0 / (r_pt * r_pt));
+                    phi_sum += u_inc * Complex64::cis(k * dr_pt).scale(inv_r * inv_r);
                 }
                 phi_sum.scale(r * dphi)
             });
@@ -394,13 +462,25 @@ pub fn propagate_ideal_lens_2d_point(
     y: f64,
     z: f64,
 ) -> Complex64 {
+    let z_eff = z.abs().max(1e-6);
     let k = 2.0 * PI / lambda;
     let rho = x.hypot(y);
+    let s_tilt = source_transverse_slope(source, k);
+    let slope_bound = (rho / z_eff).min(1.0) + s_tilt.min(1.0);
     let lens_phase = k * delta_r(radius * radius, focal_length).1;
-    let n_sub = adaptive_radial_subintervals(0.0, radius, rho, z, k, lens_phase).max(4);
-    let n_phi = ((4.0 * k * radius * (rho / z.max(1e-12)).min(1.0) / PI).ceil() as usize).max(32);
+    let src_phase = source_radial_phase_change(source, 0.0, radius, k);
+    let n_sub =
+        adaptive_radial_subintervals(0.0, radius, rho, z_eff, k, lens_phase + src_phase).max(4);
+    let n_phi = ((4.0 * k * radius * slope_bound / PI).ceil() as usize).clamp(32, 4096);
     let dr = radius / (n_sub as f64);
     let dphi = 2.0 * PI / (n_phi as f64);
+    let cos_sin_phi: Vec<(f64, f64)> = (0..n_phi)
+        .map(|ip| {
+            let phi = ((ip as f64) + 0.5) * dphi;
+            let (s, c) = phi.sin_cos();
+            (c, s)
+        })
+        .collect();
 
     let mut integral = Complex64::ZERO;
     for s in 0..n_sub {
@@ -409,16 +489,15 @@ pub fn propagate_ideal_lens_2d_point(
         integral += gl8_integrate_complex(a, b, |r| {
             let (_, dr_lens) = delta_r(r * r, focal_length);
             let mut phi_sum = Complex64::ZERO;
-            for ip in 0..n_phi {
-                let phi = ((ip as f64) + 0.5) * dphi;
-                let (sin_p, cos_p) = phi.sin_cos();
+            for &(cos_p, sin_p) in &cos_sin_phi {
                 let xi = r * cos_p;
                 let eta = r * sin_p;
                 let dx = x - xi;
                 let dy = y - eta;
-                let (r_pt, dr_pt) = delta_r(dx * dx + dy * dy, z);
+                let (r_pt, dr_pt) = delta_r(dx * dx + dy * dy, z_eff);
+                let inv_r = 1.0 / r_pt.max(1e-9);
                 let u_inc = source.evaluate(xi, eta, lambda).field;
-                phi_sum += u_inc * Complex64::cis(k * (dr_pt - dr_lens)).scale(1.0 / (r_pt * r_pt));
+                phi_sum += u_inc * Complex64::cis(k * (dr_pt - dr_lens)).scale(inv_r * inv_r);
             }
             phi_sum.scale(r * dphi)
         });
@@ -437,6 +516,13 @@ pub fn propagate_rect_fresnel_point(
     y: f64,
     z: f64,
 ) -> Complex64 {
+    if z <= 1e-12 {
+        return if x.abs() <= 0.5 * width_x && y.abs() <= 0.5 * width_y {
+            Complex64::new(amplitude, 0.0)
+        } else {
+            Complex64::ZERO
+        };
+    }
     let scale = (2.0 / (lambda * z)).sqrt();
     let u1 = scale * (-0.5 * width_x - x);
     let u2 = scale * (0.5 * width_x - x);
@@ -756,74 +842,79 @@ pub fn propagate_xz_slice(
         (z_max - z_min) / ((nz - 1) as f64)
     };
     let total = nx * nz;
-    let pinhole_weights = match &lens.geometry {
-        LensGeometry::Pinholes(pinholes) => {
-            Some(prepare_pinhole_weights(pinholes, lambda, lens.lambda_0, source))
-        }
-        _ => None,
-    };
 
-    (0..total)
-        .into_par_iter()
-        .map(|idx| {
-            let ix = idx % nx;
-            let iz = idx / nx;
-            let x = x_min + (ix as f64) * dx;
-            let z = z_min + (iz as f64) * dz;
-            match &lens.geometry {
-                LensGeometry::Rings(rings) => {
-                    if source.is_axisymmetric() {
-                        propagate_rings_1d_point(rings, lambda, lens.lambda_0, source, x.abs(), z)
-                    } else {
-                        propagate_rings_2d_point(rings, lambda, lens.lambda_0, source, x, 0.0, z)
-                    }
+    match &lens.geometry {
+        LensGeometry::Pinholes(pinholes) => {
+            let pinhole_weights = prepare_pinhole_weights(pinholes, lambda, lens.lambda_0, source);
+            (0..total)
+                .into_par_iter()
+                .map(|idx| {
+                    let ix = idx % nx;
+                    let iz = idx / nx;
+                    let x = x_min + (ix as f64) * dx;
+                    let z = z_min + (iz as f64) * dz;
+                    propagate_pinholes_point(
+                        pinholes,
+                        &pinhole_weights,
+                        lambda,
+                        lens.lambda_0,
+                        source,
+                        x,
+                        0.0,
+                        z,
+                    )
+                })
+                .collect()
+        }
+        LensGeometry::Rings(rings) => (0..total)
+            .into_par_iter()
+            .map(|idx| {
+                let ix = idx % nx;
+                let iz = idx / nx;
+                let x = x_min + (ix as f64) * dx;
+                let z = z_min + (iz as f64) * dz;
+                if source.is_axisymmetric() {
+                    propagate_rings_1d_point(rings, lambda, lens.lambda_0, source, x.abs(), z)
+                } else {
+                    propagate_rings_2d_point(rings, lambda, lens.lambda_0, source, x, 0.0, z)
                 }
-                LensGeometry::Pinholes(pinholes) => propagate_pinholes_point(
-                    pinholes,
-                    pinhole_weights.as_ref().unwrap(),
-                    lambda,
-                    lens.lambda_0,
-                    source,
-                    x,
-                    0.0,
-                    z,
-                ),
-                LensGeometry::IdealLens {
-                    radius,
-                    focal_length,
-                } => {
-                    if source.is_axisymmetric() {
-                        propagate_ideal_lens_1d_point(
-                            *radius,
-                            *focal_length,
-                            lambda,
-                            source,
-                            x.abs(),
-                            z,
-                        )
-                    } else {
-                        propagate_ideal_lens_2d_point(
-                            *radius,
-                            *focal_length,
-                            lambda,
-                            source,
-                            x,
-                            0.0,
-                            z,
-                        )
-                    }
+            })
+            .collect(),
+        LensGeometry::IdealLens {
+            radius,
+            focal_length,
+        } => (0..total)
+            .into_par_iter()
+            .map(|idx| {
+                let ix = idx % nx;
+                let iz = idx / nx;
+                let x = x_min + (ix as f64) * dx;
+                let z = z_min + (iz as f64) * dz;
+                if source.is_axisymmetric() {
+                    propagate_ideal_lens_1d_point(*radius, *focal_length, lambda, source, x.abs(), z)
+                } else {
+                    propagate_ideal_lens_2d_point(*radius, *focal_length, lambda, source, x, 0.0, z)
                 }
-                LensGeometry::Rect { width_x, width_y } => {
-                    let amp = match *source {
-                        Source::Plane { amplitude, .. }
-                        | Source::Spherical { amplitude, .. }
-                        | Source::Gaussian { amplitude, .. } => amplitude,
-                    };
+            })
+            .collect(),
+        LensGeometry::Rect { width_x, width_y } => {
+            let amp = match *source {
+                Source::Plane { amplitude, .. }
+                | Source::Spherical { amplitude, .. }
+                | Source::Gaussian { amplitude, .. } => amplitude,
+            };
+            (0..total)
+                .into_par_iter()
+                .map(|idx| {
+                    let ix = idx % nx;
+                    let iz = idx / nx;
+                    let x = x_min + (ix as f64) * dx;
+                    let z = z_min + (iz as f64) * dz;
                     propagate_rect_fresnel_point(*width_x, *width_y, lambda, amp, x, 0.0, z)
-                }
-            }
-        })
-        .collect()
+                })
+                .collect()
+        }
+    }
 }
 
 #[cfg(test)]
@@ -833,7 +924,6 @@ mod tests {
         AmplitudeFzpConfig, Conjugate, FzpPolarity, PhaseFzpConfig, RAYLEIGH_FACTOR,
         zone_radius_at_order,
     };
-    use crate::core::math::gl8_integrate_f64;
 
     /// Helper: composite 8-pt Gauss-Legendre radial power integral
     /// `2*pi * \int_{r_a}^{r_b} |U(rho, z)|^2 * rho d_rho`.
@@ -1243,9 +1333,6 @@ mod tests {
             rel_err_2d < 0.01,
             "2D pinhole energy conservation error: {rel_err_2d}"
         );
-
-        // Keep gl8_integrate_f64 used cleanly in tests if needed
-        let _ = gl8_integrate_f64(0.0, 1.0, |t| t);
     }
 
     // Additional sanity tests: IdealLens achromaticity, finite conjugate, and f32 delta_R phase check

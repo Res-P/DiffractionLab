@@ -193,7 +193,7 @@ impl Default for ViewportOutput {
 }
 
 /// Round a target physical length down to a clean `1/2/5 * 10^n` scale-bar step.
-fn nice_scale_length(target_meters: f64) -> f64 {
+pub fn nice_scale_length(target_meters: f64) -> f64 {
     if target_meters <= 0.0 || !target_meters.is_finite() {
         return 1e-3;
     }
@@ -210,6 +210,49 @@ fn nice_scale_length(target_meters: f64) -> f64 {
     nice * base
 }
 
+/// Clip line segment `[a, b]` to `clip` using Liang–Barsky algorithm.
+fn clip_segment_to_rect(a: Pos2, b: Pos2, clip: Rect) -> Option<(Pos2, Pos2)> {
+    let dx = b.x - a.x;
+    let dy = b.y - a.y;
+    let mut t0 = 0.0_f32;
+    let mut t1 = 1.0_f32;
+
+    let checks = [
+        (-dx, a.x - clip.left()),
+        (dx, clip.right() - a.x),
+        (-dy, a.y - clip.top()),
+        (dy, clip.bottom() - a.y),
+    ];
+    for (p, q) in checks {
+        if p.abs() < 1e-12 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let r = q / p;
+            if p < 0.0 {
+                if r > t1 {
+                    return None;
+                }
+                if r > t0 {
+                    t0 = r;
+                }
+            } else {
+                if r < t0 {
+                    return None;
+                }
+                if r < t1 {
+                    t1 = r;
+                }
+            }
+        }
+    }
+    Some((
+        Pos2::new(a.x + t0 * dx, a.y + t0 * dy),
+        Pos2::new(a.x + t1 * dx, a.y + t1 * dy),
+    ))
+}
+
 pub fn draw_dashed_line(
     painter: &Painter,
     a: Pos2,
@@ -218,18 +261,29 @@ pub fn draw_dashed_line(
     gap_len: f32,
     stroke: Stroke,
 ) {
-    let delta = b - a;
+    if !a.x.is_finite() || !a.y.is_finite() || !b.x.is_finite() || !b.y.is_finite() {
+        return;
+    }
+    let pad = dash_len.max(0.0) + gap_len.max(0.0) + 4.0;
+    let clip = painter.clip_rect().expand(pad);
+    let Some((ca, cb)) = clip_segment_to_rect(a, b, clip) else {
+        return;
+    };
+    let delta = cb - ca;
     let total = delta.length();
-    if total < 1e-3 {
+    if !total.is_finite() || total < 1e-3 {
         return;
     }
     let dir = delta / total;
     let step = (dash_len + gap_len).max(1.0);
+    let max_segments = 2048usize;
     let mut dist = 0.0;
-    while dist < total {
+    let mut count = 0usize;
+    while dist < total && count < max_segments {
         let d_end = (dist + dash_len).min(total);
-        painter.line_segment([a + dir * dist, a + dir * d_end], stroke);
+        painter.line_segment([ca + dir * dist, ca + dir * d_end], stroke);
         dist += step;
+        count += 1;
     }
 }
 

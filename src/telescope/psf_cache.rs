@@ -29,16 +29,6 @@ pub enum TelescopeFilter {
 }
 
 impl TelescopeFilter {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Broadband => "Широкополосный (400–700 нм)",
-            Self::HAlpha => "H-α (656.3 нм, 7 нм)",
-            Self::OIII => "O-III (500.7 нм, 7 нм)",
-            Self::SolarContinuum => "Solar Continuum (540 нм, 10 нм)",
-            Self::Custom { .. } => "Произвольный",
-        }
-    }
-
     pub fn passband_nm(self) -> Option<(f64, f64)> {
         match self {
             Self::Broadband => None,
@@ -425,9 +415,8 @@ impl L3BuildJob {
                 let r_cs = if osa_k.enabled { osa_k.r_cs.max(0.0) } else { 0.0 };
                 let p_in = (PI * self.r_eff * self.r_eff).max(1e-18);
 
-                let has_phase = pinholes.iter().any(|p| p.phase_design.abs() > 1e-6);
                 let need_reupload = self.cached_pinhole_bank.is_none()
-                    || has_phase
+                    || self.cached_pinhole_has_phase
                     || (r_cs - self.cached_pinhole_r_cs).abs() > 1e-12;
                 if need_reupload {
                     let cache = engine
@@ -442,7 +431,6 @@ impl L3BuildJob {
                         .map_err(|e| e.to_string())?;
                     self.cached_pinhole_bank = Some(cache);
                     self.cached_pinhole_r_cs = r_cs;
-                    self.cached_pinhole_has_phase = has_phase;
                 }
 
                 let bank = self.cached_pinhole_bank.as_ref().expect("bank uploaded");
@@ -582,30 +570,50 @@ impl L3BuildJob {
         }
     }
 
-    pub fn step_one_wavelength(
-        &mut self,
-        engine: &GpuDiffractionEngine,
-    ) -> Result<Option<L3PsfCache>, String> {
-        loop {
-            let start_idx = self.next_idx;
-            if let Some(cache) = self.step_work(engine, 4)? {
-                return Ok(Some(cache));
-            }
-            if self.next_idx != start_idx {
-                return Ok(None);
-            }
-            let _ = engine.wait_idle();
-        }
-    }
-
     /// Synchronous helper for tests and headless usage.
     pub fn build_all(mut self, engine: &GpuDiffractionEngine) -> Result<L3PsfCache, String> {
         loop {
             if let Some(cache) = self.step_work(engine, 4)? {
                 return Ok(cache);
             }
-            let _ = engine.wait_idle();
+            engine.wait_idle().map_err(|e| e.to_string())?;
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propagate_1d_osa_or_direct(
+    engine: &GpuDiffractionEngine,
+    lens_nodes: Vec<crate::gpu::buffers::GpuQuadNode>,
+    lambda_m: f64,
+    f_eff: Option<f64>,
+    z_focus: f64,
+    rho_max_psf: f64,
+    rhos: &[f64],
+    osa: TelescopeOsaConfig,
+    use_osa: bool,
+) -> Result<Vec<Complex64>, String> {
+    if use_osa {
+        let n_sub = osa_radial_subintervals(
+            osa.r_osa,
+            f_eff,
+            osa.z_osa,
+            z_focus - osa.z_osa,
+            rho_max_psf,
+            lambda_m,
+        );
+        let (osa_rhos, osa_weights) = make_gl8_radial_grid(osa.r_osa, n_sub);
+        let field_osa = engine
+            .propagate_quad_nodes_1d(&lens_nodes, lambda_m, &osa_rhos, osa.z_osa)
+            .map_err(|e| e.to_string())?;
+        let osa_nodes = build_osa_quad_nodes(&osa_rhos, &osa_weights, &field_osa);
+        engine
+            .propagate_quad_nodes_1d(&osa_nodes, lambda_m, rhos, z_focus - osa.z_osa)
+            .map_err(|e| e.to_string())
+    } else {
+        engine
+            .propagate_quad_nodes_1d(&lens_nodes, lambda_m, rhos, z_focus)
+            .map_err(|e| e.to_string())
     }
 }
 
@@ -624,8 +632,10 @@ fn compute_monochromatic_l3_entry(
 ) -> Result<L3PsfEntry, String> {
     let source = Source::plane_on_axis(1.0);
     let r_cs = if osa.enabled { osa.r_cs.max(0.0) } else { 0.0 };
-    let half_psf = 0.5 * ((n_psf - 1) as f64) * dx_grid;
-    let rho_max_psf = half_psf * std::f64::consts::SQRT_2;
+    let half_i = (n_psf / 2) as f64;
+    let psf_min = -half_i * dx_grid;
+    let psf_max = ((n_psf - 1) as f64 - half_i) * dx_grid;
+    let rho_max_psf = psf_min.abs().max(psf_max.abs()) * std::f64::consts::SQRT_2;
 
     // Physical incident power through the active aperture (before lens transmittance)
     let p_in = match &lens.geometry {
@@ -646,47 +656,29 @@ fn compute_monochromatic_l3_entry(
                 .map(|i| rho_max_psf * (i as f64) / ((n_prof - 1) as f64))
                 .collect();
 
-            let profile_u = if use_osa {
-                let lens_nodes = expand_rings_to_quad_nodes_masked(
-                    &active,
-                    lambda_m,
-                    lens.lambda_0,
-                    &source,
-                    osa.r_osa,
-                    osa.z_osa,
-                    None,
-                );
-                let f_eff = lens.focal_length.map(|f0| f0 * (lens.lambda_0 / lambda_m));
-                let n_sub = osa_radial_subintervals(
-                    osa.r_osa,
-                    f_eff,
-                    osa.z_osa,
-                    z_focus - osa.z_osa,
-                    rho_max_psf,
-                    lambda_m,
-                );
-                let (osa_rhos, osa_weights) = make_gl8_radial_grid(osa.r_osa, n_sub);
-                let field_osa = engine
-                    .propagate_quad_nodes_1d(&lens_nodes, lambda_m, &osa_rhos, osa.z_osa)
-                    .map_err(|e| e.to_string())?;
-                let osa_nodes = build_osa_quad_nodes(&osa_rhos, &osa_weights, &field_osa);
-                engine
-                    .propagate_quad_nodes_1d(&osa_nodes, lambda_m, &rhos, z_focus - osa.z_osa)
-                    .map_err(|e| e.to_string())?
-            } else {
-                let nodes = expand_rings_to_quad_nodes_masked(
-                    &active,
-                    lambda_m,
-                    lens.lambda_0,
-                    &source,
-                    rho_max_psf,
-                    z_focus,
-                    None,
-                );
-                engine
-                    .propagate_quad_nodes_1d(&nodes, lambda_m, &rhos, z_focus)
-                    .map_err(|e| e.to_string())?
-            };
+            let max_rho = if use_osa { osa.r_osa } else { rho_max_psf };
+            let z_prop = if use_osa { osa.z_osa } else { z_focus };
+            let lens_nodes = expand_rings_to_quad_nodes_masked(
+                &active,
+                lambda_m,
+                lens.lambda_0,
+                &source,
+                max_rho,
+                z_prop,
+                None,
+            );
+            let f_eff = lens.focal_length.map(|f0| f0 * (lens.lambda_0 / lambda_m));
+            let profile_u = propagate_1d_osa_or_direct(
+                engine,
+                lens_nodes,
+                lambda_m,
+                f_eff,
+                z_focus,
+                rho_max_psf,
+                &rhos,
+                osa,
+                use_osa,
+            )?;
 
             let psf_1d: Vec<f64> = profile_u.iter().map(|u| u.norm_sqr() / p_in).collect();
             let airy_r = 1.22 * lambda_m * z_focus / (2.0 * r_eff);
@@ -710,48 +702,29 @@ fn compute_monochromatic_l3_entry(
                 .map(|i| rho_max_psf * (i as f64) / ((n_prof - 1) as f64))
                 .collect();
 
-            let profile_u = if use_osa {
-                let lens_nodes = expand_ideal_lens_to_quad_nodes_annular(
-                    r_ap,
-                    r_cs,
-                    *focal_length,
-                    lambda_m,
-                    &source,
-                    osa.r_osa,
-                    osa.z_osa,
-                    None,
-                );
-                let n_sub = osa_radial_subintervals(
-                    osa.r_osa,
-                    Some(*focal_length),
-                    osa.z_osa,
-                    z_focus - osa.z_osa,
-                    rho_max_psf,
-                    lambda_m,
-                );
-                let (osa_rhos, osa_weights) = make_gl8_radial_grid(osa.r_osa, n_sub);
-                let field_osa = engine
-                    .propagate_quad_nodes_1d(&lens_nodes, lambda_m, &osa_rhos, osa.z_osa)
-                    .map_err(|e| e.to_string())?;
-                let osa_nodes = build_osa_quad_nodes(&osa_rhos, &osa_weights, &field_osa);
-                engine
-                    .propagate_quad_nodes_1d(&osa_nodes, lambda_m, &rhos, z_focus - osa.z_osa)
-                    .map_err(|e| e.to_string())?
-            } else {
-                let nodes = expand_ideal_lens_to_quad_nodes_annular(
-                    r_ap,
-                    r_cs,
-                    *focal_length,
-                    lambda_m,
-                    &source,
-                    rho_max_psf,
-                    z_focus,
-                    None,
-                );
-                engine
-                    .propagate_quad_nodes_1d(&nodes, lambda_m, &rhos, z_focus)
-                    .map_err(|e| e.to_string())?
-            };
+            let max_rho = if use_osa { osa.r_osa } else { rho_max_psf };
+            let z_prop = if use_osa { osa.z_osa } else { z_focus };
+            let lens_nodes = expand_ideal_lens_to_quad_nodes_annular(
+                r_ap,
+                r_cs,
+                *focal_length,
+                lambda_m,
+                &source,
+                max_rho,
+                z_prop,
+                None,
+            );
+            let profile_u = propagate_1d_osa_or_direct(
+                engine,
+                lens_nodes,
+                lambda_m,
+                Some(*focal_length),
+                z_focus,
+                rho_max_psf,
+                &rhos,
+                osa,
+                use_osa,
+            )?;
 
             let psf_1d: Vec<f64> = profile_u.iter().map(|u| u.norm_sqr() / p_in).collect();
             let airy_r = 1.22 * lambda_m * z_focus / (2.0 * r_ap);
@@ -765,77 +738,13 @@ fn compute_monochromatic_l3_entry(
                 otf,
             })
         }
-        LensGeometry::Pinholes(pinholes) => {
-            let weights = crate::core::cpu_ref::prepare_pinhole_weights(
-                &pinholes
-                    .iter()
-                    .copied()
-                    .filter(|p| {
-                        let r = p.x.hypot(p.y);
-                        r <= r_eff && r >= r_cs
-                    })
-                    .collect::<Vec<_>>(),
-                lambda_m,
-                lens.lambda_0,
-                &source,
-            );
-            let psf_grid = Grid2D {
-                x_min: -half_psf,
-                x_max: half_psf,
-                y_min: -half_psf,
-                y_max: half_psf,
-                nx: n_psf,
-                ny: n_psf,
-            };
-            let field_2d = if use_osa {
-                let lens_cache = engine
-                    .upload_pinhole_weights(&weights, lambda_m)
-                    .map_err(|e| e.to_string())?;
-                let dz = z_focus - osa.z_osa;
-                let (m, _l_osa, dx_osa, tight_grid, m_min) = select_fresnel_osa_grid(
-                    2.0 * osa.r_osa,
-                    2.0 * r_eff,
-                    lambda_m,
-                    z_focus,
-                    dz,
-                    true,
-                );
-                let tight_field = engine
-                    .propagate_cached_pinholes_xy(&lens_cache, &tight_grid, osa.z_osa)
-                    .map_err(|e| e.to_string())?;
-                let (field_m, dx_out) = fresnel_osa_propagate_xy(
-                    &tight_field,
-                    tight_grid.nx,
-                    m_min,
-                    m,
-                    dx_osa,
-                    osa.r_osa,
-                    lambda_m,
-                    dz,
-                );
-                resample_fresnel_osa_to_grid(&field_m, m, dx_out, &psf_grid).0
-            } else {
-                engine
-                    .propagate_pinholes_xy(&weights, lambda_m, &psf_grid, z_focus)
-                    .map_err(|e| e.to_string())?
-            };
-            let psf_2d: Vec<f64> = field_2d.iter().map(|u| u.norm_sqr() / p_in).collect();
-            let otf = build_otf_from_2d_psf(&psf_2d, n_psf, n_fft, dx_grid);
-            Ok(L3PsfEntry {
-                lambda_m,
-                delta_lambda_nm,
-                z_plane: z_focus,
-                psf_1d: None,
-                psf_2d: Some((psf_2d, n_psf, dx_grid)),
-                otf,
-            })
-        }
+        LensGeometry::Pinholes(_) => unreachable!("Pinholes are handled incrementally in step_work"),
         LensGeometry::Rect { .. } => {
             let psf_grid = Grid2D {
-                x_min: -half_psf,
-                x_max: half_psf,
-                y_min: -half_psf,
-                y_max: half_psf,
+                x_min: psf_min,
+                x_max: psf_max,
+                y_min: psf_min,
+                y_max: psf_max,
                 nx: n_psf,
                 ny: n_psf,
             };
@@ -856,7 +765,7 @@ fn compute_monochromatic_l3_entry(
 
 #[inline]
 pub fn sample_1d_psf_linear(psf_1d: &[f64], rho_max: f64, rho: f64) -> f64 {
-    if psf_1d.is_empty() || rho > rho_max {
+    if psf_1d.is_empty() || !rho_max.is_finite() || rho_max <= 0.0 || !rho.is_finite() || rho > rho_max {
         return 0.0;
     }
     let t = (rho / rho_max).clamp(0.0, 1.0) * ((psf_1d.len() - 1) as f64);
@@ -881,12 +790,19 @@ fn build_otf_from_1d_psf(
     let d_area = dx_grid * dx_grid;
 
     let mut wrapped = vec![Complex64::ZERO; n_fft * n_fft];
-    let rows: Vec<Vec<(usize, Complex64)>> = (0..n_psf)
-        .into_par_iter()
-        .map(|ky| {
-            let dy_idx = (ky as isize) - half;
+    wrapped
+        .par_chunks_mut(n_fft)
+        .enumerate()
+        .for_each(|(wy, dst_row)| {
+            let dy_idx = if (wy as isize) < n_isize - half {
+                wy as isize
+            } else {
+                (wy as isize) - n_isize
+            };
+            if dy_idx < -half || dy_idx >= (n_psf as isize) - half {
+                return;
+            }
             let cy = (dy_idx as f64) * dx_grid;
-            let mut row = Vec::with_capacity(n_psf);
             for kx in 0..n_psf {
                 let dx_idx = (kx as isize) - half;
                 let wx = dx_idx.rem_euclid(n_isize) as usize;
@@ -900,19 +816,9 @@ fn build_otf_from_1d_psf(
                         sum += sample_1d_psf_linear(psf_1d, rho_max, (cx + ox).hypot(cy + oy));
                     }
                 }
-                row.push((wx, Complex64::new(sum * inv_sub2 * d_area, 0.0)));
+                dst_row[wx] = Complex64::new(sum * inv_sub2 * d_area, 0.0);
             }
-            row
-        })
-        .collect();
-
-    for (ky, row) in rows.into_iter().enumerate() {
-        let wy = ((ky as isize) - half).rem_euclid(n_isize) as usize;
-        let row_off = wy * n_fft;
-        for (wx, val) in row {
-            wrapped[row_off + wx] = val;
-        }
-    }
+        });
 
     fft_2d_inplace(&mut wrapped, n_fft, n_fft, false);
     wrapped

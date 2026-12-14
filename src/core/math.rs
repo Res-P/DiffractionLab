@@ -141,10 +141,21 @@ impl Div for Complex64 {
     type Output = Self;
     #[inline]
     fn div(self, rhs: Self) -> Self {
-        let denom = rhs.norm_sqr();
-        Self {
-            re: (self.re * rhs.re + self.im * rhs.im) / denom,
-            im: (self.im * rhs.re - self.re * rhs.im) / denom,
+        // Smith's algorithm to avoid intermediate overflow/underflow
+        if rhs.re.abs() >= rhs.im.abs() {
+            let r = rhs.im / rhs.re;
+            let denom = rhs.re + rhs.im * r;
+            Self {
+                re: (self.re + self.im * r) / denom,
+                im: (self.im - self.re * r) / denom,
+            }
+        } else {
+            let r = rhs.re / rhs.im;
+            let denom = rhs.re * r + rhs.im;
+            Self {
+                re: (self.re * r + self.im) / denom,
+                im: (self.im * r - self.re) / denom,
+            }
         }
     }
 }
@@ -192,10 +203,14 @@ impl SplitMix64 {
 #[inline]
 pub fn delta_r(r_perp_sq: f64, z: f64) -> (f64, f64) {
     let r = (r_perp_sq + z * z).sqrt();
-    let dr = if r + z > 0.0 {
-        r_perp_sq / (r + z)
+    let dr = if z >= 0.0 {
+        if r + z > 0.0 {
+            r_perp_sq / (r + z)
+        } else {
+            0.0
+        }
     } else {
-        0.0
+        r - z
     };
     (r, dr)
 }
@@ -233,6 +248,9 @@ fn hankel_bessel_j(x: f64, mu: f64, chi: f64) -> f64 {
 /// Bessel function of the first kind `J_0(x)` in `f64`.
 #[inline]
 pub fn bessel_j0(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     let ax = x.abs();
     if ax <= 12.0 {
         let half_sq = -0.25 * ax * ax;
@@ -271,6 +289,9 @@ fn jinc_series(ax: f64) -> f64 {
 /// Bessel function of the first kind `J_1(x)` in `f64`.
 #[inline]
 pub fn bessel_j1(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if x == 0.0 {
         return 0.0;
     }
@@ -286,6 +307,9 @@ pub fn bessel_j1(x: f64) -> f64 {
 /// Normalized Airy function `jinc(x) = 2 * J_1(x) / x`, with `jinc(0) = 1`.
 #[inline]
 pub fn jinc(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     let ax = x.abs();
     if ax <= 12.0 {
         jinc_series(ax)
@@ -345,15 +369,20 @@ pub fn gl8_integrate_complex<F: FnMut(f64) -> Complex64>(a: f64, b: f64, mut f: 
 /// Fresnel cosine and sine integrals `(C(u), S(u))`:
 /// `C(u) = \int_0^u cos(pi * t^2 / 2) dt`, `S(u) = \int_0^u sin(pi * t^2 / 2) dt`.
 pub fn fresnel_cs(u: f64) -> (f64, f64) {
+    if u.is_nan() {
+        return (f64::NAN, f64::NAN);
+    }
     if u == 0.0 {
         return (0.0, 0.0);
     }
     let sign = u.signum();
     let x = u.abs();
+    if x.is_infinite() || x > 1e75 {
+        return (0.5 * sign, 0.5 * sign);
+    }
 
     let (c, s) = if x <= 2.5 {
         let x2 = x * x;
-        let x4 = x2 * x2;
         let arg = FRAC_PI_2 * x2;
         let arg2 = arg * arg;
 
@@ -380,20 +409,17 @@ pub fn fresnel_cs(u: f64) -> (f64, f64) {
                 break;
             }
         }
-        let _ = x4;
         (c_sum, s_sum)
     } else if x < 6.0 {
         let n_sub = ((x * x).ceil() as usize).max(8);
         let h = x / (n_sub as f64);
-        let mut c_sum = 0.0;
-        let mut s_sum = 0.0;
+        let mut sum = Complex64::ZERO;
         for j in 0..n_sub {
             let a = (j as f64) * h;
             let b = a + h;
-            c_sum += gl8_integrate_f64(a, b, |t| (FRAC_PI_2 * t * t).cos());
-            s_sum += gl8_integrate_f64(a, b, |t| (FRAC_PI_2 * t * t).sin());
+            sum += gl8_integrate_complex(a, b, |t| Complex64::cis(FRAC_PI_2 * t * t));
         }
-        (c_sum, s_sum)
+        (sum.re, sum.im)
     } else {
         // Asymptotic expansion for x >= 6.0
         let z = PI * x * x;
@@ -496,5 +522,25 @@ mod tests {
         assert!((s_mid - 0.496_312_998_967_375).abs() < 1e-11);
         assert!((c_6 - c6_ref).abs() < 1e-7);
         assert!((s_6 - s6_ref).abs() < 1e-7);
+
+        let (c_inf, s_inf) = fresnel_cs(f64::INFINITY);
+        assert_eq!((c_inf, s_inf), (0.5, 0.5));
+        let (c_ninf, s_ninf) = fresnel_cs(f64::NEG_INFINITY);
+        assert_eq!((c_ninf, s_ninf), (-0.5, -0.5));
+        let (c_nan, s_nan) = fresnel_cs(f64::NAN);
+        assert!(c_nan.is_nan() && s_nan.is_nan());
+    }
+
+    #[test]
+    fn delta_r_negative_z_and_complex_div_extreme() {
+        let (r_neg, dr_neg) = delta_r(0.0, -0.05);
+        assert!((r_neg - 0.05).abs() < 1e-15);
+        assert!((dr_neg - 0.10).abs() < 1e-15);
+
+        let a = Complex64::new(2.0e200, -4.0e200);
+        let b = Complex64::new(1.0e200, 1.0e200);
+        let q = a / b;
+        assert!(q.re.is_finite() && q.im.is_finite());
+        assert!((q.re - (-1.0)).abs() < 1e-12 && (q.im - (-3.0)).abs() < 1e-12);
     }
 }

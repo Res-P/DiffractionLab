@@ -12,8 +12,10 @@ struct Complex {
 }
 
 struct GpuPinhole {
-    x: f32,
-    y: f32,
+    x_hi: f32,
+    x_lo: f32,
+    y_hi: f32,
+    y_lo: f32,
     radius: f32,
     _pad: f32,
     weight_re: f32,
@@ -37,30 +39,50 @@ struct PinholeUniforms {
     chunk_count: u32,
     mode: u32,
     flags: u32,
+    zero_f32: f32,
+    _pad0: u32,
+    _pad1: u32,
+    _pad2: u32,
 }
 
 @group(0) @binding(0) var<uniform> params: PinholeUniforms;
 @group(0) @binding(1) var<storage, read> pinholes: array<GpuPinhole>;
 @group(0) @binding(2) var<storage, read_write> output: array<Complex>;
 
-// --- Emulated double-float (df64 = (hi, lo)) arithmetic ---
+// --- Portable emulated double-float (df64 = (hi, lo)) arithmetic ---
+// Uses Veltkamp/Dekker splitting + runtime uniform zero to prevent fast-math contraction
+// on Metal, DX12 FXC/WARP, and GLES 3.1.
+
+const VELTKAMP_SPLIT: f32 = 4097.0;
 
 fn quick_two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let e = b - (s - a);
+    let z = params.zero_f32;
+    let s = (a + b) + z;
+    let e = b - ((s - a) + z);
     return vec2<f32>(s, e);
 }
 
 fn two_sum(a: f32, b: f32) -> vec2<f32> {
-    let s = a + b;
-    let v = s - a;
-    let e = (a - (s - v)) + (b - v);
+    let z = params.zero_f32;
+    let s = (a + b) + z;
+    let v = (s - a) + z;
+    let e = (a - ((s - v) + z)) + (b - v);
     return vec2<f32>(s, e);
+}
+
+fn split_f32(a: f32) -> vec2<f32> {
+    let z = params.zero_f32;
+    let t = (VELTKAMP_SPLIT * a) + z;
+    let hi = t - ((t - a) + z);
+    let lo = a - hi;
+    return vec2<f32>(hi, lo);
 }
 
 fn two_prod(a: f32, b: f32) -> vec2<f32> {
     let p = a * b;
-    let e = fma(a, b, -p);
+    let sa = split_f32(a);
+    let sb = split_f32(b);
+    let e = ((sa.x * sb.x - p) + sa.x * sb.y + sa.y * sb.x) + sa.y * sb.y;
     return vec2<f32>(p, e);
 }
 
@@ -79,6 +101,12 @@ fn df64_sub(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 fn df64_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     let p = two_prod(a.x, b.x);
     let e = p.y + a.x * b.y + a.y * b.x;
+    return quick_two_sum(p.x, e);
+}
+
+fn df64_sqr(a: vec2<f32>) -> vec2<f32> {
+    let p = two_prod(a.x, a.x);
+    let e = p.y + 2.0 * a.x * a.y;
     return quick_two_sum(p.x, e);
 }
 
@@ -152,7 +180,7 @@ fn jinc(u: f32) -> f32 {
     }
 }
 
-@compute @workgroup_size(16, 16, 1)
+@compute @workgroup_size(8, 8, 1)
 fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (gid.x >= params.nx || gid.y >= params.ny) {
         return;
@@ -164,18 +192,20 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     if (params.mode == MODE_XY) {
         y_df = df64_add(params.y_min, df64_mul(params.dy, vec2<f32>(f32(gid.y), 0.0)));
-        z_df = select(params.z_fixed, vec2<f32>(1e-6, 0.0), abs(params.z_fixed.x) < 1e-6);
+        z_df = select(params.z_fixed, vec2<f32>(1e-6, 0.0), params.z_fixed.x < 1e-6);
     } else {
         y_df = params.z_fixed;
         let z_raw_df = df64_add(params.y_min, df64_mul(params.dy, vec2<f32>(f32(gid.y), 0.0)));
         z_df = select(z_raw_df, vec2<f32>(1e-6, 0.0), z_raw_df.x < 1e-6);
     }
 
-    let z_sq_df = df64_mul(z_df, z_df);
+    let z_sq_df = df64_sqr(z_df);
     let idx = gid.y * params.nx + gid.x;
 
     var acc_re: f32 = 0.0;
     var acc_im: f32 = 0.0;
+    var c_re: f32 = 0.0;
+    var c_im: f32 = 0.0;
     if ((params.flags & FLAG_CLEAR) == 0u) {
         let prev = output[idx];
         acc_re = prev.re;
@@ -185,23 +215,32 @@ fn main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let end_idx = params.chunk_start + params.chunk_count;
     for (var j: u32 = params.chunk_start; j < end_idx; j = j + 1u) {
         let p = pinholes[j];
-        let dx_df = df64_sub(x_df, vec2<f32>(p.x, 0.0));
-        let dy_df = df64_sub(y_df, vec2<f32>(p.y, 0.0));
-        let r_perp_sq = df64_add(df64_mul(dx_df, dx_df), df64_mul(dy_df, dy_df));
+        let dx_df = df64_sub(x_df, vec2<f32>(p.x_hi, p.x_lo));
+        let dy_df = df64_sub(y_df, vec2<f32>(p.y_hi, p.y_lo));
+        let r_perp_sq = df64_add(df64_sqr(dx_df), df64_sqr(dy_df));
         let r_j_df = df64_sqrt(df64_add(r_perp_sq, z_sq_df));
         let dr_j_df = df64_div(r_perp_sq, df64_add(r_j_df, z_df));
 
         let phase = df64_fract_phase(dr_j_df, params.inv_lambda);
-        let r_j = max(r_j_df.x, 1e-9);
-        let qx = params.k * (dx_df.x / r_j - p.alpha);
-        let qy = params.k * (dy_df.x / r_j - p.beta);
-        let u_j = p.radius * sqrt(qx * qx + qy * qy);
-        let scale = jinc(u_j) / (r_j * r_j);
+        let inv_r = 1.0 / max(r_j_df.x, 1e-9);
+        let sx = dx_df.x * inv_r - p.alpha;
+        let sy = dy_df.x * inv_r - p.beta;
+        let u_j = p.radius * params.k * sqrt(sx * sx + sy * sy);
+        let scale = jinc(u_j) * inv_r * inv_r;
 
         let c = cos(phase) * scale;
         let s = sin(phase) * scale;
-        acc_re = acc_re + (p.weight_re * c - p.weight_im * s);
-        acc_im = acc_im + (p.weight_re * s + p.weight_im * c);
+        let term_re = p.weight_re * c - p.weight_im * s;
+        let term_im = p.weight_re * s + p.weight_im * c;
+        let y_re = term_re - c_re;
+        let t_re = acc_re + y_re;
+        c_re = (t_re - acc_re) - y_re;
+        acc_re = t_re;
+
+        let y_im = term_im - c_im;
+        let t_im = acc_im + y_im;
+        c_im = (t_im - acc_im) - y_im;
+        acc_im = t_im;
     }
 
     if ((params.flags & FLAG_FINALIZE) != 0u) {

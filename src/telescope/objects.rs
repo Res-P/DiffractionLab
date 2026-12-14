@@ -2,7 +2,7 @@ use rayon::prelude::*;
 
 use crate::core::Complex64;
 
-use super::color::{rgb_to_albedo, srgb_u8_to_linear};
+use super::color::srgb_u8_to_linear;
 
 #[derive(Debug, Clone)]
 pub struct RgbImageData {
@@ -15,6 +15,11 @@ pub struct RgbImageData {
 impl RgbImageData {
     pub fn from_file(path: &str) -> Result<Self, String> {
         let img = image::open(path).map_err(|e| format!("Не удалось открыть '{path}': {e}"))?;
+        let img = if img.width() > 2048 || img.height() > 2048 {
+            img.resize(2048, 2048, image::imageops::FilterType::Triangle)
+        } else {
+            img
+        };
         let rgb = img.to_rgb8();
         let width = rgb.width() as usize;
         let height = rgb.height() as usize;
@@ -45,6 +50,9 @@ impl RgbImageData {
         let rgb = img.to_rgb8();
         let src_w = rgb.width() as usize;
         let src_h = rgb.height() as usize;
+        if src_w == 0 || src_h == 0 || target_size == 0 {
+            return Err("Изображение имеет нулевой размер".to_owned());
+        }
         let raw = rgb.into_raw();
 
         let mut min_x = src_w;
@@ -73,8 +81,8 @@ impl RgbImageData {
         let box_w = (max_x - min_x + 1) as f64;
         let box_h = (max_y - min_y + 1) as f64;
         let side = box_w.max(box_h);
-        let cx = 0.5 * ((min_x + max_x) as f64);
-        let cy = 0.5 * ((min_y + max_y) as f64);
+        let cx = 0.5 * ((min_x + max_x + 1) as f64);
+        let cy = 0.5 * ((min_y + max_y + 1) as f64);
         let x0_crop = cx - 0.5 * side;
         let y0_crop = cy - 0.5 * side;
 
@@ -328,6 +336,7 @@ pub fn sample_object_spectral_layer(
     }
     let half_obj = 0.5 * (n_obj as f64);
     let scale = illuminant * filter_t;
+    let [br, bg, bb] = super::color::rgb_basis(lambda_nm);
 
     padded
         .par_chunks_mut(n_fft)
@@ -344,7 +353,7 @@ pub fn sample_object_spectral_layer(
                     continue;
                 }
                 let [r_lin, g_lin, b_lin] = obj_rgb.sample_bilinear_srgb(u, v);
-                let alb = rgb_to_albedo(r_lin, g_lin, b_lin, lambda_nm);
+                let alb = r_lin * br + g_lin * bg + b_lin * bb;
                 *cell = Complex64::new(alb * scale, 0.0);
             }
         });

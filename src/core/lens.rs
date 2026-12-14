@@ -54,21 +54,10 @@ impl Ring {
     /// relief depth dispersion-free scaling `Delta phi(lambda) = Delta phi_0 * (lambda_0 / lambda)`.
     #[inline]
     pub fn transmittance(&self, lambda: f64, lambda_0: f64) -> Complex64 {
+        if self.phase_design == 0.0 {
+            return Complex64::new(self.amp as f64, 0.0);
+        }
         let phase = (self.phase_design as f64) * (lambda_0 / lambda);
-        Complex64::from_polar(self.amp as f64, phase)
-    }
-
-    /// Complex transmittance `t(lambda)` with material refractive-index dispersion.
-    #[inline]
-    pub fn transmittance_dispersive(
-        &self,
-        lambda: f64,
-        lambda_0: f64,
-        n_lambda: f64,
-        n_lambda_0: f64,
-    ) -> Complex64 {
-        let phase =
-            (self.phase_design as f64) * (lambda_0 / lambda) * ((n_lambda - 1.0) / (n_lambda_0 - 1.0));
         Complex64::from_polar(self.amp as f64, phase)
     }
 
@@ -92,20 +81,10 @@ pub struct Pinhole {
 impl Pinhole {
     #[inline]
     pub fn transmittance(&self, lambda: f64, lambda_0: f64) -> Complex64 {
+        if self.phase_design == 0.0 {
+            return Complex64::new(self.amp as f64, 0.0);
+        }
         let phase = (self.phase_design as f64) * (lambda_0 / lambda);
-        Complex64::from_polar(self.amp as f64, phase)
-    }
-
-    #[inline]
-    pub fn transmittance_dispersive(
-        &self,
-        lambda: f64,
-        lambda_0: f64,
-        n_lambda: f64,
-        n_lambda_0: f64,
-    ) -> Complex64 {
-        let phase =
-            (self.phase_design as f64) * (lambda_0 / lambda) * ((n_lambda - 1.0) / (n_lambda_0 - 1.0));
         Complex64::from_polar(self.amp as f64, phase)
     }
 
@@ -183,14 +162,24 @@ pub fn estimate_fresnel_zones(
     lambda_0: f64,
     conjugate: Conjugate,
 ) -> usize {
-    if diameter <= 0.0 || focal_length <= 0.0 || lambda_0 <= 0.0 {
+    if !diameter.is_finite()
+        || !focal_length.is_finite()
+        || !lambda_0.is_finite()
+        || diameter <= 0.0
+        || focal_length <= 0.0
+        || lambda_0 <= 0.0
+    {
         return 0;
     }
     let r = 0.5 * diameter;
+    let r_sq = r * r;
     let opd = match conjugate {
-        Conjugate::Infinite => (r * r + focal_length * focal_length).sqrt() - focal_length,
+        Conjugate::Infinite => super::math::delta_r(r_sq, focal_length).1,
         Conjugate::Finite { s_o, s_i } => {
-            ((r * r + s_o * s_o).sqrt() - s_o) + ((r * r + s_i * s_i).sqrt() - s_i)
+            if !s_o.is_finite() || !s_i.is_finite() || s_o <= 0.0 || s_i <= 0.0 {
+                return 0;
+            }
+            super::math::delta_r(r_sq, s_o).1 + super::math::delta_r(r_sq, s_i).1
         }
     };
     let n = (2.0 * opd / lambda_0).floor();
@@ -220,6 +209,9 @@ fn subring_hole_count(r_sub: f64, d_eff: f64, r_lens: f64, cfg: &PhotonSieveConf
 /// Fast estimate of the total number of holes a `PhotonSieveConfig` would generate,
 /// short-circuiting above `MAX_SAFE_PINHOLES` or `MAX_SAFE_ZONES`.
 pub fn estimate_photon_sieve_holes(cfg: &PhotonSieveConfig) -> usize {
+    if !cfg.k_sep.is_finite() || cfg.k_sep <= 0.0 {
+        return 0;
+    }
     let num_zones = estimate_fresnel_zones(cfg.diameter, cfg.focal_length, cfg.lambda_0, cfg.conjugate);
     if num_zones > MAX_SAFE_ZONES {
         return MAX_SAFE_PINHOLES.saturating_add(1);
@@ -294,11 +286,20 @@ pub fn fresnel_zone_radii(
     lambda_0: f64,
     conjugate: Conjugate,
 ) -> Vec<f64> {
+    if !radius.is_finite()
+        || !focal_length.is_finite()
+        || !lambda_0.is_finite()
+        || radius <= 0.0
+        || focal_length <= 0.0
+        || lambda_0 <= 0.0
+    {
+        return vec![0.0];
+    }
     let mut radii = vec![0.0];
     let mut n = 1usize;
     loop {
         let r_n = zone_radius_at_order(n as f64, focal_length, lambda_0, conjugate);
-        if r_n > radius {
+        if !r_n.is_finite() || r_n > radius {
             break;
         }
         radii.push(r_n);
@@ -433,6 +434,20 @@ pub enum LensKind {
     IdealLens,
 }
 
+impl LensKind {
+    /// Human-readable Russian display label for this optical element kind.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AmplitudeFzp => "Амплитудная ЗПФ",
+            Self::PhaseFzp { .. } => "Фазовая ЗПФ / Киноформ",
+            Self::PhotonSieve => "Фотонное сито",
+            Self::Circle => "Круглая апертура",
+            Self::Rect => "Прямоугольная апертура",
+            Self::IdealLens => "Идеальная тонкая линза",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum LensGeometry {
     Rings(Vec<Ring>),
@@ -521,9 +536,9 @@ pub struct Lens {
 impl Lens {
     /// Generate an amplitude Fresnel zone plate (`Amplitude FZP`).
     pub fn amplitude_fzp(cfg: AmplitudeFzpConfig) -> Self {
-        assert!(cfg.diameter > 0.0, "diameter must be positive");
-        assert!(cfg.focal_length > 0.0, "focal_length must be positive");
-        assert!(cfg.lambda_0 > 0.0, "lambda_0 must be positive");
+        assert!(cfg.diameter.is_finite() && cfg.diameter > 0.0, "diameter must be finite and positive");
+        assert!(cfg.focal_length.is_finite() && cfg.focal_length > 0.0, "focal_length must be finite and positive");
+        assert!(cfg.lambda_0.is_finite() && cfg.lambda_0 > 0.0, "lambda_0 must be finite and positive");
 
         let r_lens = 0.5 * cfg.diameter;
         let radii = fresnel_zone_radii(r_lens, cfg.focal_length, cfg.lambda_0, cfg.conjugate);
@@ -576,9 +591,9 @@ impl Lens {
 
     /// Generate a binary (`levels = 2`) or multilevel (`levels = 4, 8, ...`) phase zone plate (`Phase FZP`).
     pub fn phase_fzp(cfg: PhaseFzpConfig) -> Self {
-        assert!(cfg.diameter > 0.0, "diameter must be positive");
-        assert!(cfg.focal_length > 0.0, "focal_length must be positive");
-        assert!(cfg.lambda_0 > 0.0, "lambda_0 must be positive");
+        assert!(cfg.diameter.is_finite() && cfg.diameter > 0.0, "diameter must be finite and positive");
+        assert!(cfg.focal_length.is_finite() && cfg.focal_length > 0.0, "focal_length must be finite and positive");
+        assert!(cfg.lambda_0.is_finite() && cfg.lambda_0 > 0.0, "lambda_0 must be finite and positive");
         assert!(cfg.levels >= 2, "Phase FZP requires at least 2 phase levels");
 
         let r_lens = 0.5 * cfg.diameter;
@@ -772,8 +787,8 @@ impl Lens {
 
     /// Generate a clear circular aperture (`Circle`).
     pub fn circle(diameter: f64, lambda_0: f64) -> Self {
-        assert!(diameter > 0.0, "diameter must be positive");
-        assert!(lambda_0 > 0.0, "lambda_0 must be positive");
+        assert!(diameter.is_finite() && diameter > 0.0, "diameter must be finite and positive");
+        assert!(lambda_0.is_finite() && lambda_0 > 0.0, "lambda_0 must be finite and positive");
 
         let r_lens = 0.5 * diameter;
         let ring = Ring {
@@ -807,8 +822,11 @@ impl Lens {
 
     /// Generate a clear rectangular aperture (`Rect`).
     pub fn rect(width_x: f64, width_y: f64, lambda_0: f64) -> Self {
-        assert!(width_x > 0.0 && width_y > 0.0, "rectangle dimensions must be positive");
-        assert!(lambda_0 > 0.0, "lambda_0 must be positive");
+        assert!(
+            width_x.is_finite() && width_x > 0.0 && width_y.is_finite() && width_y > 0.0,
+            "rectangle dimensions must be finite and positive"
+        );
+        assert!(lambda_0.is_finite() && lambda_0 > 0.0, "lambda_0 must be finite and positive");
 
         let d_eff = width_x.min(width_y);
         let r_bound = 0.5 * width_x.hypot(width_y);
@@ -840,9 +858,9 @@ impl Lens {
 
     /// Generate an ideal aberration-free thin lens (`IdealLens`) as a reference baseline.
     pub fn ideal_lens(diameter: f64, focal_length: f64, lambda_0: f64) -> Self {
-        assert!(diameter > 0.0, "diameter must be positive");
-        assert!(focal_length > 0.0, "focal_length must be positive");
-        assert!(lambda_0 > 0.0, "lambda_0 must be positive");
+        assert!(diameter.is_finite() && diameter > 0.0, "diameter must be finite and positive");
+        assert!(focal_length.is_finite() && focal_length > 0.0, "focal_length must be finite and positive");
+        assert!(lambda_0.is_finite() && lambda_0 > 0.0, "lambda_0 must be finite and positive");
 
         let r_lens = 0.5 * diameter;
         let open_area = PI * r_lens * r_lens;
@@ -878,7 +896,11 @@ impl Lens {
 
         let (kind_tag, levels): (u8, u32) = match self.kind {
             LensKind::AmplitudeFzp => (0, 0),
-            LensKind::PhaseFzp { levels } => (1, levels as u32),
+            LensKind::PhaseFzp { levels } => (
+                1,
+                u32::try_from(levels)
+                    .map_err(|_| LensIoError::InvalidFormat("phase levels exceed u32"))?,
+            ),
             LensKind::PhotonSieve => (2, 0),
             LensKind::Circle => (3, 0),
             LensKind::Rect => (4, 0),
@@ -959,7 +981,12 @@ impl Lens {
         let levels = read_u32(r)? as usize;
         let kind = match kind_tag {
             0 => LensKind::AmplitudeFzp,
-            1 => LensKind::PhaseFzp { levels },
+            1 => {
+                if levels < 2 {
+                    return Err(LensIoError::InvalidFormat("phase FZP levels must be >= 2"));
+                }
+                LensKind::PhaseFzp { levels }
+            }
             2 => LensKind::PhotonSieve,
             3 => LensKind::Circle,
             4 => LensKind::Rect,
@@ -970,11 +997,23 @@ impl Lens {
         let radius = read_f64(r)?;
         let focal_length = read_opt_f64(r)?;
         let lambda_0 = read_f64(r)?;
+        if !radius.is_finite()
+            || radius <= 0.0
+            || !lambda_0.is_finite()
+            || lambda_0 <= 0.0
+            || focal_length.is_some_and(|f| !f.is_finite() || f <= 0.0)
+        {
+            return Err(LensIoError::InvalidFormat("invalid scalar lens parameters"));
+        }
+
+        let to_usize = |v: u64| -> Result<usize, LensIoError> {
+            usize::try_from(v).map_err(|_| LensIoError::InvalidFormat("count exceeds usize"))
+        };
 
         let metrics = LensMetrics {
-            num_zones: read_u64(r)? as usize,
-            num_rings: read_u64(r)? as usize,
-            num_holes: read_u64(r)? as usize,
+            num_zones: to_usize(read_u64(r)?)?,
+            num_rings: to_usize(read_u64(r)?)?,
+            num_holes: to_usize(read_u64(r)?)?,
             min_zone_width: read_opt_f64(r)?,
             min_hole_diameter: read_opt_f64(r)?,
             numerical_aperture: read_opt_f64(r)?,
@@ -989,42 +1028,91 @@ impl Lens {
         let geom_tag = read_u8(r)?;
         let geometry = match geom_tag {
             0 => {
-                let count = read_u64(r)? as usize;
+                let count = to_usize(read_u64(r)?)?;
+                if count > MAX_SAFE_ZONES * 8 {
+                    return Err(LensIoError::InvalidFormat("ring count exceeds safety limit"));
+                }
                 let mut rings = Vec::with_capacity(count.min(1_000_000));
                 for _ in 0..count {
+                    let r_in = read_f64(r)?;
+                    let r_out = read_f64(r)?;
+                    let amp = read_f32(r)?;
+                    let phase_design = read_f32(r)?;
+                    if !r_in.is_finite() || !r_out.is_finite() || !amp.is_finite() || !phase_design.is_finite() {
+                        return Err(LensIoError::InvalidFormat("non-finite ring data"));
+                    }
                     rings.push(Ring {
-                        r_in: read_f64(r)?,
-                        r_out: read_f64(r)?,
-                        amp: read_f32(r)?,
-                        phase_design: read_f32(r)?,
+                        r_in,
+                        r_out,
+                        amp,
+                        phase_design,
                     });
                 }
                 LensGeometry::Rings(rings)
             }
             1 => {
-                let count = read_u64(r)? as usize;
+                let count = to_usize(read_u64(r)?)?;
+                if count > MAX_SAFE_PINHOLES {
+                    return Err(LensIoError::InvalidFormat("pinhole count exceeds safety limit"));
+                }
                 let mut holes = Vec::with_capacity(count.min(1_000_000));
                 for _ in 0..count {
+                    let x = read_f64(r)?;
+                    let y = read_f64(r)?;
+                    let radius = read_f64(r)?;
+                    let amp = read_f32(r)?;
+                    let phase_design = read_f32(r)?;
+                    if !x.is_finite()
+                        || !y.is_finite()
+                        || !radius.is_finite()
+                        || radius <= 0.0
+                        || !amp.is_finite()
+                        || !phase_design.is_finite()
+                    {
+                        return Err(LensIoError::InvalidFormat("non-finite pinhole data"));
+                    }
                     holes.push(Pinhole {
-                        x: read_f64(r)?,
-                        y: read_f64(r)?,
-                        radius: read_f64(r)?,
-                        amp: read_f32(r)?,
-                        phase_design: read_f32(r)?,
+                        x,
+                        y,
+                        radius,
+                        amp,
+                        phase_design,
                     });
                 }
                 LensGeometry::Pinholes(holes)
             }
-            2 => LensGeometry::IdealLens {
-                radius: read_f64(r)?,
-                focal_length: read_f64(r)?,
-            },
-            3 => LensGeometry::Rect {
-                width_x: read_f64(r)?,
-                width_y: read_f64(r)?,
-            },
+            2 => {
+                let rad = read_f64(r)?;
+                let foc = read_f64(r)?;
+                if !rad.is_finite() || rad <= 0.0 || !foc.is_finite() || foc <= 0.0 {
+                    return Err(LensIoError::InvalidFormat("invalid ideal lens geometry"));
+                }
+                LensGeometry::IdealLens {
+                    radius: rad,
+                    focal_length: foc,
+                }
+            }
+            3 => {
+                let width_x = read_f64(r)?;
+                let width_y = read_f64(r)?;
+                if !width_x.is_finite() || width_x <= 0.0 || !width_y.is_finite() || width_y <= 0.0 {
+                    return Err(LensIoError::InvalidFormat("invalid rect geometry"));
+                }
+                LensGeometry::Rect { width_x, width_y }
+            }
             _ => return Err(LensIoError::InvalidFormat("unknown LensGeometry tag")),
         };
+
+        let geom_matches = matches!(
+            (&kind, &geometry),
+            (LensKind::AmplitudeFzp | LensKind::PhaseFzp { .. } | LensKind::Circle, LensGeometry::Rings(_))
+                | (LensKind::PhotonSieve, LensGeometry::Pinholes(_))
+                | (LensKind::IdealLens, LensGeometry::IdealLens { .. })
+                | (LensKind::Rect, LensGeometry::Rect { .. })
+        );
+        if !geom_matches {
+            return Err(LensIoError::InvalidFormat("LensKind/LensGeometry mismatch"));
+        }
 
         Ok(Self {
             kind,
@@ -1394,7 +1482,10 @@ mod tests {
         }
 
         // File save/load roundtrip
-        let tmp_path = std::env::temp_dir().join("diffraction_lab_test_roundtrip.dlens");
+        let tmp_path = std::env::temp_dir().join(format!(
+            "diffraction_lab_test_roundtrip_{}.dlens",
+            std::process::id()
+        ));
         lenses[2].save_dlens(&tmp_path).expect("save_dlens");
         let loaded = Lens::load_dlens(&tmp_path).expect("load_dlens");
         let _ = std::fs::remove_file(&tmp_path);
@@ -1403,6 +1494,13 @@ mod tests {
         // Reject bad magic
         let bad = b"NOTDLENS\x01\x00\x00\x00";
         assert!(Lens::read_dlens(&mut bad.as_slice()).is_err());
+
+        // Reject NaN radius in corrupted stream
+        let mut raw = Vec::new();
+        lenses[3].write_dlens(&mut raw).expect("write");
+        // Overwrite radius (offset 8 + 4 + 1 + 4 = 17) with NaN bytes
+        raw[17..25].copy_from_slice(&f64::NAN.to_le_bytes());
+        assert!(Lens::read_dlens(&mut raw.as_slice()).is_err());
     }
 
     #[test]

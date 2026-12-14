@@ -28,19 +28,19 @@ pub struct DiffractionApp {
 }
 
 impl DiffractionApp {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         let (gpu_info, engine) = if let Some(rs) = &cc.wgpu_render_state {
             let info = rs.adapter.get_info();
             log::info!("Initialized wgpu adapter: {} ({:?})", info.name, info.backend);
-            let engine = GpuDiffractionEngine::new(
+            let engine = GpuDiffractionEngine::new_with_device_type(
                 Arc::new(rs.device.clone()),
                 Arc::new(rs.queue.clone()),
-            );
+                info.device_type,
+            )?;
             (format!("{} ({:?})", info.name, info.backend), engine)
         } else {
             log::warn!("wgpu_render_state unavailable, falling back to headless engine");
-            let engine = GpuDiffractionEngine::new_headless()
-                .expect("Failed to initialize headless GPU engine");
+            let engine = GpuDiffractionEngine::new_headless()?;
             ("headless fallback".to_owned(), engine)
         };
 
@@ -50,7 +50,7 @@ impl DiffractionApp {
         let mut telescope = TelescopeState::default();
         telescope.on_lens_changed(&designer.lens);
 
-        Self {
+        Ok(Self {
             gpu_info,
             gpu_load_limit_pct: 50,
             engine,
@@ -59,7 +59,7 @@ impl DiffractionApp {
             bench,
             telescope,
             last_bench_status: None,
-        }
+        })
     }
 }
 
@@ -109,7 +109,9 @@ impl eframe::App for DiffractionApp {
                 });
                 ui.separator();
 
-                if let Some(st) = &self.last_bench_status {
+                if self.active_tab == AppTab::Bench
+                    && let Some(st) = &self.last_bench_status
+                {
                     if !st.solver_label.is_empty() {
                         let color = if st.solver_label.starts_with("FFT") {
                             egui::Color32::from_rgb(100, 220, 160)

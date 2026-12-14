@@ -135,7 +135,7 @@ pub fn xyz_to_linear_srgb(xyz: [f64; 3]) -> [f64; 3] {
 /// Planck black-body spectral radiance `B(lambda, T)` in relative units (`lambda` in meters).
 #[inline]
 pub fn planck_radiance(lambda_m: f64, temp_k: f64) -> f64 {
-    if lambda_m <= 0.0 || temp_k <= 0.0 {
+    if !lambda_m.is_finite() || !temp_k.is_finite() || lambda_m <= 0.0 || temp_k <= 0.0 {
         return 0.0;
     }
     const H_C_OVER_K: f64 = 0.014_387_768_77; // h*c / k_B in m*K
@@ -144,7 +144,7 @@ pub fn planck_radiance(lambda_m: f64, temp_k: f64) -> f64 {
         return 0.0;
     }
     let l5 = lambda_m.powi(5);
-    1.0 / (l5 * (x.exp() - 1.0))
+    1.0 / (l5 * x.exp_m1())
 }
 
 /// Standard CIE D65 relative spectral power distribution from 380 nm to 780 nm (5 nm steps).
@@ -172,15 +172,22 @@ pub fn solar_spectrum(lambda_nm: f64) -> f64 {
     (CIE_D65_SPD[idx] * (1.0 - t) + CIE_D65_SPD[idx + 1] * t) / 100.0
 }
 
+static SRGB_U8_TO_LINEAR_LUT: std::sync::LazyLock<[f64; 256]> =
+    std::sync::LazyLock::new(|| {
+        std::array::from_fn(|c| {
+            let s = (c as f64) / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    });
+
 /// Inverse sRGB gamma (u8 -> linear `[0, 1]`).
 #[inline]
 pub fn srgb_u8_to_linear(c: u8) -> f64 {
-    let s = (c as f64) / 255.0;
-    if s <= 0.04045 {
-        s / 12.92
-    } else {
-        ((s + 0.055) / 1.055).powf(2.4)
-    }
+    SRGB_U8_TO_LINEAR_LUT[c as usize]
 }
 
 /// Forward sRGB gamma (`[0, 1]` -> u8).
@@ -223,19 +230,15 @@ pub enum ToneMappingMode {
     Asinh { alpha: f64 },
 }
 
-impl ToneMappingMode {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Linear => "Linear",
-            Self::Reinhard => "Reinhard",
-            Self::Asinh { .. } => "Asinh (астро)",
-        }
-    }
-}
-
 #[inline]
 fn apply_tonemap_channel(v: f64, exposure: f64, mode: ToneMappingMode) -> f64 {
+    if v.is_nan() {
+        return 0.0;
+    }
     let e = (v.max(0.0)) * exposure;
+    if !e.is_finite() {
+        return 1.0;
+    }
     match mode {
         ToneMappingMode::Linear => e.clamp(0.0, 1.0),
         ToneMappingMode::Reinhard => e / (1.0 + e),
@@ -256,6 +259,9 @@ pub fn hdr_xyz_to_color_image(
     tonemap: ToneMappingMode,
     eyepiece_circle_radius_norm: Option<f32>,
 ) -> ColorImage {
+    if width == 0 || height == 0 || xyz.len() < width * height {
+        return ColorImage::filled([1, 1], Color32::BLACK);
+    }
     let mut pixels = vec![Color32::BLACK; width * height];
     let w_f = width.max(1) as f32;
     let h_f = height.max(1) as f32;
@@ -330,5 +336,15 @@ mod tests {
             (r_n - g_n).abs() < 0.04 && (b_n - g_n).abs() < 0.04,
             "White spectrum not neutral in linear sRGB: R={r_n:.4}, G={g_n:.4}, B={b_n:.4}"
         );
+    }
+
+    #[test]
+    fn hdr_xyz_guards_zero_size_and_infinity() {
+        let empty_img = hdr_xyz_to_color_image(0, 0, &[], 1.0, ToneMappingMode::Reinhard, None);
+        assert_eq!(empty_img.resolution(), [1, 1]);
+
+        let inf_xyz = vec![[0.95047e307, 1.0e307, 1.08883e307]; 4];
+        let inf_img = hdr_xyz_to_color_image(2, 2, &inf_xyz, 1e10, ToneMappingMode::Reinhard, None);
+        assert_eq!(inf_img.pixels()[0], Color32::WHITE);
     }
 }

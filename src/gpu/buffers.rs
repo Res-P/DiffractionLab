@@ -15,6 +15,8 @@ pub const FLAG_FINALIZE: u32 = 2;
 pub const MODE_XY: u32 = 0;
 pub const MODE_XZ: u32 = 1;
 
+pub const MAX_QUAD_NODES: usize = 1_000_000;
+
 /// Split an `f64` into an emulated double-float `[hi, lo]` pair for WGSL `vec2<f32>`.
 #[inline]
 pub fn f64_to_df64(x: f64) -> [f32; 2] {
@@ -38,12 +40,14 @@ impl From<GpuComplex> for Complex64 {
     }
 }
 
-/// 2D pinhole element with precomputed L2 weight and local wavefront slope (32 bytes, 16-byte aligned).
+/// 2D pinhole element with `df64` coordinates, precomputed L2 weight, and local wavefront slope (40 bytes).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct GpuPinhole {
-    pub x: f32,
-    pub y: f32,
+    pub x_hi: f32,
+    pub x_lo: f32,
+    pub y_hi: f32,
+    pub y_lo: f32,
     pub radius: f32,
     pub _pad: f32,
     pub weight_re: f32,
@@ -52,7 +56,7 @@ pub struct GpuPinhole {
     pub beta: f32,
 }
 
-/// Uniform parameters for `pinholes.wgsl` (80 bytes = 5 x 16-byte rows, no implicit padding).
+/// Uniform parameters for `pinholes.wgsl` (96 bytes = 6 x 16-byte rows, no implicit padding).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Default, Pod, Zeroable)]
 pub struct PinholeUniforms {
@@ -70,6 +74,10 @@ pub struct PinholeUniforms {
     pub chunk_count: u32,
     pub mode: u32,
     pub flags: u32,
+    pub zero_f32: f32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 /// Pre-expanded 1D Gauss-Legendre quadrature node for concentric rings / `IdealLens` (16 bytes).
@@ -94,7 +102,7 @@ pub struct Rings1dUniforms {
     pub chunk_start: u32,
     pub chunk_count: u32,
     pub flags: u32,
-    pub _pad0: u32,
+    pub zero_f32: f32,
     pub _pad1: u32,
 }
 
@@ -114,15 +122,15 @@ pub struct RingsXzUniforms {
     pub chunk_start: u32,
     pub chunk_count: u32,
     pub flags: u32,
-    pub _pad0: u32,
+    pub zero_f32: f32,
     pub _pad1: u32,
     pub _pad2: u32,
 }
 
 const _: () = {
     assert!(std::mem::size_of::<GpuComplex>() == 8);
-    assert!(std::mem::size_of::<GpuPinhole>() == 32);
-    assert!(std::mem::size_of::<PinholeUniforms>() == 80);
+    assert!(std::mem::size_of::<GpuPinhole>() == 40);
+    assert!(std::mem::size_of::<PinholeUniforms>() == 96);
     assert!(std::mem::size_of::<PinholeUniforms>().is_multiple_of(16));
     assert!(std::mem::size_of::<GpuQuadNode>() == 16);
     assert!(std::mem::size_of::<Rings1dUniforms>() == 48);
@@ -135,15 +143,21 @@ const _: () = {
 pub fn pack_pinhole_weights(weights: &[PinholeWeight]) -> Vec<GpuPinhole> {
     weights
         .iter()
-        .map(|w| GpuPinhole {
-            x: w.x as f32,
-            y: w.y as f32,
-            radius: w.radius as f32,
-            _pad: 0.0,
-            weight_re: w.weight.re as f32,
-            weight_im: w.weight.im as f32,
-            alpha: w.alpha as f32,
-            beta: w.beta as f32,
+        .map(|w| {
+            let [x_hi, x_lo] = f64_to_df64(w.x);
+            let [y_hi, y_lo] = f64_to_df64(w.y);
+            GpuPinhole {
+                x_hi,
+                x_lo,
+                y_hi,
+                y_lo,
+                radius: w.radius as f32,
+                _pad: 0.0,
+                weight_re: w.weight.re as f32,
+                weight_im: w.weight.im as f32,
+                alpha: w.alpha as f32,
+                beta: w.beta as f32,
+            }
         })
         .collect()
 }
@@ -157,30 +171,52 @@ fn adaptive_radial_subintervals(
     k: f64,
     extra_phase_change: f64,
 ) -> usize {
-    let r0_in = (r_in * r_in + max_rho * max_rho + z * z).sqrt();
-    let r0_out = (r_out * r_out + max_rho * max_rho + z * z).sqrt();
+    let z_eff = z.abs().max(1e-6);
+    let rho_eff = max_rho.abs();
+    let r0_in = (r_in * r_in + rho_eff * rho_eff + z_eff * z_eff).sqrt().max(1e-12);
+    let r0_out = (r_out * r_out + rho_eff * rho_eff + z_eff * z_eff).sqrt().max(1e-12);
     let dphi_prop = k * (r0_out - r0_in).abs();
-    let u_in = k * r_in * max_rho / r0_in;
-    let u_out = k * r_out * max_rho / r0_out;
+    let u_in = k * r_in * rho_eff / r0_in;
+    let u_out = k * r_out * rho_eff / r0_out;
     let du_bessel = (u_out - u_in).abs();
-    let total_osc = dphi_prop + du_bessel + extra_phase_change;
-    ((total_osc / (1.5 * PI)).ceil() as usize).max(1)
+    let total_osc = dphi_prop + du_bessel + extra_phase_change.max(0.0);
+    if !total_osc.is_finite() {
+        return 16;
+    }
+    ((total_osc / (1.5 * PI)).ceil() as usize).clamp(1, 4096)
 }
 
 #[inline]
 fn source_radial_phase_change(source: &Source, r_in: f64, r_out: f64, k: f64) -> f64 {
+    let dr_width = (r_out - r_in).abs();
     match *source {
-        Source::Plane { .. } => 0.0,
-        Source::Spherical { z_s, .. } => {
+        Source::Plane {
+            theta_x, theta_y, ..
+        } => {
+            let s_tilt = theta_x.sin().hypot(theta_y.sin());
+            k * s_tilt * dr_width
+        }
+        Source::Spherical {
+            x_s, y_s, z_s, ..
+        } => {
             let s_in = (r_in * r_in + z_s * z_s).sqrt();
             let s_out = (r_out * r_out + z_s * z_s).sqrt();
-            k * (s_out - s_in).abs()
+            let s_off = x_s.hypot(y_s) / z_s.abs().max(1e-12);
+            k * ((s_out - s_in).abs() + s_off * dr_width)
         }
-        Source::Gaussian { waist, z_0, .. } => {
+        Source::Gaussian {
+            waist,
+            z_0,
+            x_s,
+            y_s,
+            ..
+        } => {
             let lambda = 2.0 * PI / k;
-            let z_r = PI * waist * waist / lambda;
-            let inv_rc = z_0 / (z_0 * z_0 + z_r * z_r);
-            (0.5 * k * inv_rc.abs() * (r_out * r_out - r_in * r_in)).abs()
+            let w_eff = waist.max(1e-12);
+            let z_r = (PI * w_eff * w_eff / lambda).max(1e-18);
+            let inv_rc = z_0 / (z_0 * z_0 + z_r * z_r).max(1e-30);
+            let s_off = x_s.hypot(y_s) * inv_rc.abs();
+            (0.5 * k * inv_rc.abs() * (r_out * r_out - r_in * r_in)).abs() + k * s_off * dr_width
         }
     }
 }
@@ -504,10 +540,10 @@ pub fn expand_rings_to_2d_pinhole_weights(
 
     let bound = match mask {
         Some(m) if m.hard_clip_square_half_width().is_some() => {
-            max_r.min(m.hard_clip_square_half_width().unwrap())
+            max_r.min(m.hard_clip_square_half_width().unwrap_or(max_r))
         }
         Some(m) if m.hard_clip_circle_radius().is_some() => {
-            max_r.min(m.hard_clip_circle_radius().unwrap())
+            max_r.min(m.hard_clip_circle_radius().unwrap_or(max_r))
         }
         _ => max_r,
     };
@@ -622,10 +658,10 @@ pub fn expand_ideal_lens_to_2d_pinhole_weights_annular(
     }
     let bound = match mask {
         Some(m) if m.hard_clip_square_half_width().is_some() => {
-            radius.min(m.hard_clip_square_half_width().unwrap())
+            radius.min(m.hard_clip_square_half_width().unwrap_or(radius))
         }
         Some(m) if m.hard_clip_circle_radius().is_some() => {
-            radius.min(m.hard_clip_circle_radius().unwrap())
+            radius.min(m.hard_clip_circle_radius().unwrap_or(radius))
         }
         _ => radius,
     };

@@ -48,7 +48,11 @@ pub enum GpuError {
     NoAdapter,
     RequestDevice(wgpu::RequestDeviceError),
     BufferMap(wgpu::BufferAsyncError),
+    CallbackDropped,
+    MapRange(String),
     Poll(wgpu::PollError),
+    PipelineInit(String),
+    WorkgroupLimitExceeded { requested: u32, limit: u32 },
     BufferTooLarge { requested: u64, limit: u64 },
     UnsupportedGeometry(&'static str),
 }
@@ -59,7 +63,14 @@ impl fmt::Display for GpuError {
             Self::NoAdapter => write!(f, "No suitable wgpu adapter found"),
             Self::RequestDevice(e) => write!(f, "Failed to request wgpu device: {e}"),
             Self::BufferMap(e) => write!(f, "Failed to map GPU staging buffer: {e}"),
+            Self::CallbackDropped => write!(f, "GPU buffer map callback dropped (device lost)"),
+            Self::MapRange(e) => write!(f, "Failed to read mapped GPU buffer: {e}"),
             Self::Poll(e) => write!(f, "Device poll failed: {e}"),
+            Self::PipelineInit(e) => write!(f, "Failed to compile GPU compute pipeline: {e}"),
+            Self::WorkgroupLimitExceeded { requested, limit } => write!(
+                f,
+                "GPU workgroup dispatch ({requested}) exceeds device limit ({limit})"
+            ),
             Self::BufferTooLarge { requested, limit } => write!(
                 f,
                 "GPU buffer size ({requested} bytes) exceeds device limit ({limit} bytes)"
@@ -196,10 +207,43 @@ impl PinholeRenderJob {
     }
 }
 
+/// Check whether a `wgpu::Adapter` supports the compute-shader capabilities required by DiffractionLab.
+pub fn is_compute_capable(adapter: &wgpu::Adapter) -> bool {
+    let caps = adapter.get_downlevel_capabilities();
+    if !caps.flags.contains(wgpu::DownlevelFlags::COMPUTE_SHADERS) {
+        return false;
+    }
+    let lim = adapter.limits();
+    lim.max_storage_buffers_per_shader_stage >= 3
+        && lim.max_compute_invocations_per_workgroup >= 64
+        && lim.max_compute_workgroup_size_x >= 64
+        && lim.max_compute_workgroup_size_y >= 8
+}
+
+/// Build portable `wgpu::Limits` clamped to the adapter's actual capabilities, avoiding
+/// excessive DX12 iGPU descriptor heap allocations while enabling larger storage buffers when available.
+pub fn recommended_device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+    let a = adapter.limits();
+    let mut lim = wgpu::Limits::downlevel_defaults().using_resolution(a.clone());
+    lim.max_storage_buffers_per_shader_stage = lim.max_storage_buffers_per_shader_stage.min(a.max_storage_buffers_per_shader_stage);
+    lim.max_compute_workgroups_per_dimension = lim.max_compute_workgroups_per_dimension.min(a.max_compute_workgroups_per_dimension);
+    lim.max_compute_invocations_per_workgroup = 64.min(a.max_compute_invocations_per_workgroup);
+    lim.max_compute_workgroup_size_x = 64.min(a.max_compute_workgroup_size_x);
+    lim.max_compute_workgroup_size_y = 8.min(a.max_compute_workgroup_size_y);
+    lim.max_compute_workgroup_size_z = 1.min(a.max_compute_workgroup_size_z);
+    lim.max_buffer_size = a.max_buffer_size.min(1024 * 1024 * 1024);
+    lim.max_storage_buffer_binding_size = a.max_storage_buffer_binding_size.min(512 * 1024 * 1024);
+    lim.min_uniform_buffer_offset_alignment = lim.min_uniform_buffer_offset_alignment.max(a.min_uniform_buffer_offset_alignment);
+    lim.min_storage_buffer_offset_alignment = lim.min_storage_buffer_offset_alignment.max(a.min_storage_buffer_offset_alignment);
+    lim.max_non_sampler_bindings = a.max_non_sampler_bindings.min(4096);
+    lim
+}
+
 /// GPU compute engine for analytical diffraction (2D pinholes and 1D concentric rings).
 pub struct GpuDiffractionEngine {
     device: Arc<wgpu::Device>,
     queue: Arc<wgpu::Queue>,
+    device_type: wgpu::DeviceType,
     pinholes_bgl: wgpu::BindGroupLayout,
     pinholes_pipeline: wgpu::ComputePipeline,
     rings_1d_bgl: wgpu::BindGroupLayout,
@@ -213,6 +257,18 @@ pub struct GpuDiffractionEngine {
 impl GpuDiffractionEngine {
     /// Initialize from an existing `wgpu::Device` and `wgpu::Queue` (e.g., shared with `eframe`).
     pub fn new(device: Arc<wgpu::Device>, queue: Arc<wgpu::Queue>) -> Self {
+        Self::new_with_device_type(device, queue, wgpu::DeviceType::IntegratedGpu)
+            .expect("Failed to initialize GPU compute pipelines")
+    }
+
+    /// Initialize from an existing `wgpu::Device`, `wgpu::Queue`, and `DeviceType`, returning
+    /// a `Result` instead of panicking on shader/pipeline validation errors.
+    pub fn new_with_device_type(
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        device_type: wgpu::DeviceType,
+    ) -> Result<Self, GpuError> {
+        let scope = device.push_error_scope(wgpu::ErrorFilter::Validation);
         let pinholes_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("pinholes.wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/pinholes.wgsl").into()),
@@ -391,9 +447,14 @@ impl GpuDiffractionEngine {
             cache: None,
         });
 
-        Self {
+        if let Some(err) = block_on(scope.pop()) {
+            return Err(GpuError::PipelineInit(err.to_string()));
+        }
+
+        Ok(Self {
             device,
             queue,
+            device_type,
             pinholes_bgl,
             pinholes_pipeline,
             rings_1d_bgl,
@@ -402,36 +463,55 @@ impl GpuDiffractionEngine {
             rings_xz_pipeline,
             pinhole_chunk_size: DEFAULT_PINHOLE_CHUNK_SIZE,
             node_chunk_size: DEFAULT_NODE_CHUNK_SIZE,
-        }
+        })
     }
 
     /// Create a headless `wgpu` device and queue for tests and CLI usage without a window.
     pub fn new_headless() -> Result<Self, GpuError> {
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle());
-        let adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        let instance =
+            wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+        let hw_adapter = block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
             compatible_surface: None,
             force_fallback_adapter: false,
             ..Default::default()
         }))
-        .or_else(|_| {
-            block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        .ok()
+        .filter(is_compute_capable);
+
+        let adapter = match hw_adapter {
+            Some(a) => a,
+            None => block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: None,
                 force_fallback_adapter: true,
                 ..Default::default()
             }))
-        })
-        .map_err(|_| GpuError::NoAdapter)?;
+            .ok()
+            .filter(is_compute_capable)
+            .ok_or(GpuError::NoAdapter)?,
+        };
 
+        let device_type = adapter.get_info().device_type;
+        let required_limits = recommended_device_limits(&adapter);
         let (device, queue) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: wgpu::Limits::downlevel_defaults()
-                .using_resolution(adapter.limits()),
+            required_limits,
             ..Default::default()
         }))
         .map_err(GpuError::RequestDevice)?;
 
-        Ok(Self::new(Arc::new(device), Arc::new(queue)))
+        Self::new_with_device_type(Arc::new(device), Arc::new(queue), device_type)
+    }
+
+    #[inline]
+    fn eval_budget(&self) -> usize {
+        match self.device_type {
+            wgpu::DeviceType::DiscreteGpu => 200_000_000,
+            wgpu::DeviceType::IntegratedGpu
+            | wgpu::DeviceType::VirtualGpu
+            | wgpu::DeviceType::Other => 25_000_000,
+            wgpu::DeviceType::Cpu => 8_000_000,
+        }
     }
 
     #[must_use]
@@ -554,9 +634,13 @@ impl GpuDiffractionEngine {
                     let t = p.transmittance(lambda, lambda_0);
                     let area = std::f64::consts::PI * p.radius * p.radius;
                     let w = inc.field * t * area;
+                    let [x_hi, x_lo] = f64_to_df64(p.x);
+                    let [y_hi, y_lo] = f64_to_df64(p.y);
                     local.push(GpuPinhole {
-                        x: p.x as f32,
-                        y: p.y as f32,
+                        x_hi,
+                        x_lo,
+                        y_hi,
+                        y_lo,
                         radius: p.radius as f32,
                         _pad: 0.0,
                         weight_re: w.re as f32,
@@ -756,7 +840,7 @@ impl GpuDiffractionEngine {
         let adaptive_chunk = if self.pinhole_chunk_size < DEFAULT_PINHOLE_CHUNK_SIZE {
             self.pinhole_chunk_size
         } else {
-            (2_000_000_000usize / strip_pixels.max(1)).clamp(self.pinhole_chunk_size, 131_072)
+            (self.eval_budget() / strip_pixels.max(1)).clamp(1024, 131_072)
         };
 
         let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
@@ -854,8 +938,21 @@ impl GpuDiffractionEngine {
         let output_buf = job.output_buf.as_ref().unwrap();
         let staging_buf = job.staging_buf.as_ref().unwrap();
 
-        let wg_x = (job.nx as u32).div_ceil(16);
-        let wg_y = (cur_ny as u32).div_ceil(16);
+        let wg_x = (job.nx as u32).div_ceil(8);
+        let wg_y = (cur_ny as u32).div_ceil(8);
+        let wg_limit = self.device.limits().max_compute_workgroups_per_dimension;
+        if wg_x > wg_limit {
+            return Err(GpuError::WorkgroupLimitExceeded {
+                requested: wg_x,
+                limit: wg_limit,
+            });
+        }
+        if wg_y > wg_limit {
+            return Err(GpuError::WorkgroupLimitExceeded {
+                requested: wg_y,
+                limit: wg_limit,
+            });
+        }
         let inv_lambda = f64_to_df64(1.0 / job.lambda);
         let k = (2.0 * PI / job.lambda) as f32;
         let out_size = (cur_pixels * std::mem::size_of::<GpuComplex>()) as u64;
@@ -894,6 +991,10 @@ impl GpuDiffractionEngine {
                 chunk_count: count as u32,
                 mode: job.mode,
                 flags,
+                zero_f32: 0.0,
+                _pad0: 0,
+                _pad1: 0,
+                _pad2: 0,
             };
 
             self.queue
@@ -928,6 +1029,7 @@ impl GpuDiffractionEngine {
             if is_last {
                 let strip_field = self.read_complex_buffer(staging_buf, cur_pixels)?;
                 if job.strip_y_start == 0 && cur_ny == job.ny {
+                    job.strip_y_start = job.ny;
                     return Ok(Some(strip_field));
                 }
                 job.accumulated_field.extend_from_slice(&strip_field);
@@ -957,7 +1059,7 @@ impl GpuDiffractionEngine {
             if let Some(field) = self.step_pinhole_job(&mut job, 4)? {
                 return Ok(field);
             }
-            let _ = self.wait_idle();
+            self.wait_idle()?;
         }
     }
 
@@ -1050,7 +1152,7 @@ impl GpuDiffractionEngine {
             if let Some(field) = self.step_pinhole_job(&mut job, 4)? {
                 return Ok(field);
             }
-            let _ = self.wait_idle();
+            self.wait_idle()?;
         }
     }
 
@@ -1069,6 +1171,7 @@ impl GpuDiffractionEngine {
             return Ok(vec![Complex64::ZERO; num_rhos]);
         };
         let rhos_df: Vec<[f32; 2]> = rhos.iter().map(|&r| f64_to_df64(r)).collect();
+        self.check_storage_buffer_size(std::mem::size_of_val(rhos_df.as_slice()) as u64)?;
         let rhos_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1096,6 +1199,8 @@ impl GpuDiffractionEngine {
         }
 
         let rhos_df: Vec<[f32; 2]> = rhos.iter().map(|&r| f64_to_df64(r)).collect();
+        self.check_storage_buffer_size(std::mem::size_of_val(nodes) as u64)?;
+        self.check_storage_buffer_size(std::mem::size_of_val(rhos_df.as_slice()) as u64)?;
         let nodes_buf = self
             .device
             .create_buffer_init(&wgpu::util::BufferInitDescriptor {
@@ -1124,6 +1229,7 @@ impl GpuDiffractionEngine {
         z: f64,
     ) -> Result<Vec<Complex64>, GpuError> {
         let out_size = (num_rhos * std::mem::size_of::<GpuComplex>()) as u64;
+        self.check_storage_buffer_size(out_size)?;
         let output_buf = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("rings_1d_output"),
             size: out_size,
@@ -1193,7 +1299,7 @@ impl GpuDiffractionEngine {
                 chunk_start: start as u32,
                 chunk_count: count as u32,
                 flags,
-                _pad0: 0,
+                zero_f32: 0.0,
                 _pad1: 0,
             };
 
@@ -1304,9 +1410,16 @@ impl GpuDiffractionEngine {
             ],
         });
 
-        let wg_x = (nx as u32).div_ceil(16);
+        let wg_x = (nx as u32).div_ceil(8);
+        let wg_limit = limits.max_compute_workgroups_per_dimension;
+        if wg_x > wg_limit {
+            return Err(GpuError::WorkgroupLimitExceeded {
+                requested: wg_x,
+                limit: wg_limit,
+            });
+        }
         let total_nodes = cache.num_nodes;
-        let chunk_size = self.node_chunk_size;
+        let chunk_size = (self.eval_budget() / max_strip_pixels.max(1)).clamp(256, self.node_chunk_size);
         let num_chunks = total_nodes.div_ceil(chunk_size);
         let inv_lambda = f64_to_df64(1.0 / cache.lambda);
         let k = (2.0 * PI / cache.lambda) as f32;
@@ -1317,7 +1430,13 @@ impl GpuDiffractionEngine {
             let cur_nz = (nz - iz0).min(strip_nz);
             let cur_pixels = nx * cur_nz;
             let cur_out_size = (cur_pixels * std::mem::size_of::<GpuComplex>()) as u64;
-            let wg_z = (cur_nz as u32).div_ceil(16);
+            let wg_z = (cur_nz as u32).div_ceil(8);
+            if wg_z > wg_limit {
+                return Err(GpuError::WorkgroupLimitExceeded {
+                    requested: wg_z,
+                    limit: wg_limit,
+                });
+            }
             let z_start = z_min + (iz0 as f64) * dz;
 
             for chunk_idx in 0..num_chunks {
@@ -1344,7 +1463,7 @@ impl GpuDiffractionEngine {
                     chunk_start: start as u32,
                     chunk_count: count as u32,
                     flags,
-                    _pad0: 0,
+                    zero_f32: 0.0,
                     _pad1: 0,
                     _pad2: 0,
                 };
@@ -1395,9 +1514,10 @@ impl GpuDiffractionEngine {
         nz: usize,
     ) -> Result<Vec<Complex64>, GpuError> {
         let max_rho = x_min.abs().max(x_max.abs());
+        let z_ref = z_min.min(z_max).max(1e-6);
         let nodes = match &lens.geometry {
             LensGeometry::Rings(rings) => {
-                expand_rings_to_quad_nodes(rings, lambda, lens.lambda_0, source, max_rho, z_min)
+                expand_rings_to_quad_nodes(rings, lambda, lens.lambda_0, source, max_rho, z_ref)
             }
             LensGeometry::IdealLens {
                 radius,
@@ -1408,7 +1528,7 @@ impl GpuDiffractionEngine {
                 lambda,
                 source,
                 max_rho,
-                z_min,
+                z_ref,
             ),
             LensGeometry::Pinholes(_) => {
                 return Err(GpuError::UnsupportedGeometry(
@@ -1421,7 +1541,7 @@ impl GpuDiffractionEngine {
                 ));
             }
         };
-        let cache = self.upload_quad_nodes(&nodes, lambda, max_rho, z_min)?;
+        let cache = self.upload_quad_nodes(&nodes, lambda, max_rho, z_ref)?;
         self.propagate_cached_quad_nodes_xz(&cache, x_min, x_max, nx, z_min, z_max, nz)
     }
 
@@ -1497,10 +1617,12 @@ impl GpuDiffractionEngine {
             .poll(wgpu::PollType::wait_indefinitely())
             .map_err(GpuError::Poll)?;
         rx.recv()
-            .expect("map_async callback dropped")
+            .map_err(|_| GpuError::CallbackDropped)?
             .map_err(GpuError::BufferMap)?;
 
-        let data = slice.get_mapped_range().expect("get_mapped_range");
+        let data = slice
+            .get_mapped_range()
+            .map_err(|e| GpuError::MapRange(e.to_string()))?;
         let gpu_vals: &[GpuComplex] = bytemuck::cast_slice(&data);
         let result: Vec<Complex64> = gpu_vals[..count].iter().copied().map(Complex64::from).collect();
         drop(data);
@@ -2663,5 +2785,48 @@ mod tests {
             max_outside < 0.15 * max_in_ring,
             "Unexpected energy outside r=33mm: out={max_outside:.4e}, ring={max_in_ring:.4e}"
         );
+    }
+
+    #[test]
+    fn test_gpu_rings_1d_negative_rho_symmetry_and_single_strip_job_completion() {
+        let _guard = gpu_test_guard();
+        let engine = GpuDiffractionEngine::new_headless().expect("headless GPU init");
+        let lambda = 550e-9;
+        let lens = Lens::circle(4e-3, lambda);
+        let rings = match &lens.geometry {
+            LensGeometry::Rings(r) => r,
+            _ => unreachable!(),
+        };
+        let source = Source::plane_on_axis(1.0);
+        let rhos = [0.0, 50e-6, -50e-6, 150e-6, -150e-6];
+        let prof = engine
+            .propagate_rings_1d(rings, lambda, lambda, &source, &rhos, 0.1)
+            .expect("rings 1d");
+        assert!((prof[1] - prof[2]).norm() < 1e-6 * prof[1].norm().max(1.0));
+        assert!((prof[3] - prof[4]).norm() < 1e-6 * prof[3].norm().max(1.0));
+
+        // Verify single-strip PinholeRenderJob completes cleanly and stays complete if polled again
+        let holes = vec![PinholeWeight {
+            x: 0.0,
+            y: 0.0,
+            radius: 50e-6,
+            weight: Complex64::new(std::f64::consts::PI * 2500e-12, 0.0),
+            alpha: 0.0,
+            beta: 0.0,
+        }];
+        let cache = engine.upload_pinhole_weights(&holes, lambda).expect("upload");
+        let grid = Grid2D {
+            x_min: -1e-4,
+            x_max: 1e-4,
+            y_min: -1e-4,
+            y_max: 1e-4,
+            nx: 16,
+            ny: 16,
+        };
+        let mut job = engine.begin_pinhole_xy_job(&cache, &grid, 0.05);
+        let first = engine.step_pinhole_job(&mut job, 4).expect("first step");
+        assert!(first.is_some());
+        let second = engine.step_pinhole_job(&mut job, 4).expect("second step");
+        assert!(second.is_some());
     }
 }

@@ -5,6 +5,8 @@ use egui::{
     TextureOptions,
 };
 
+use rayon::prelude::*;
+
 use crate::core::lens::{Lens, LensGeometry};
 use crate::gpu::GpuDiffractionEngine;
 use crate::telescope::color::{ToneMappingMode, hdr_xyz_to_color_image, planck_radiance, solar_spectrum};
@@ -86,12 +88,12 @@ pub struct TelescopeState {
     planet_theta_arcsec: f64,
     custom_image_path: String,
     custom_image_error: Option<String>,
-    jupiter_img: RgbImageData,
-    mars_img: RgbImageData,
-    moon_img: RgbImageData,
+    jupiter_img: Option<RgbImageData>,
+    mars_img: Option<RgbImageData>,
+    moon_img: Option<RgbImageData>,
     custom_img: Option<RgbImageData>,
-    disk_img: RgbImageData,
-    target_img: RgbImageData,
+    disk_img: Option<RgbImageData>,
+    target_img: Option<RgbImageData>,
 
     // Eyepiece & Focuser
     eyepiece_f_mm: f64,
@@ -137,10 +139,10 @@ pub struct TelescopeState {
     cached_hdr_cx_rad: f64,
     cached_hdr_cy_rad: f64,
     texture: Option<TextureHandle>,
-    last_color_image: Option<ColorImage>,
     save_status: Option<(bool, String)>,
     last_render_ms: f64,
     last_error: Option<String>,
+    failed_l3_key: Option<u64>,
 }
 
 impl Default for TelescopeState {
@@ -161,12 +163,12 @@ impl Default for TelescopeState {
             planet_theta_arcsec: 40.0,
             custom_image_path: String::new(),
             custom_image_error: None,
-            jupiter_img: generate_jupiter_preset(512),
-            mars_img: generate_mars_preset(512),
-            moon_img: generate_moon_preset(512),
+            jupiter_img: None,
+            mars_img: None,
+            moon_img: None,
             custom_img: None,
-            disk_img: generate_bright_disk(256),
-            target_img: generate_resolution_target(256),
+            disk_img: None,
+            target_img: None,
             eyepiece_f_mm: 10.0,
             afov_deg: 60.0,
             show_eyepiece_mask: false,
@@ -202,10 +204,10 @@ impl Default for TelescopeState {
             cached_hdr_cx_rad: 0.0,
             cached_hdr_cy_rad: 0.0,
             texture: None,
-            last_color_image: None,
             save_status: None,
             last_render_ms: 0.0,
             last_error: None,
+            failed_l3_key: None,
         }
     }
 }
@@ -218,6 +220,8 @@ impl TelescopeState {
         self.l3_lens = None;
         self.l3_ideal = None;
         self.active_job = None;
+        self.last_error = None;
+        self.failed_l3_key = None;
         self.hdr_dirty = true;
     }
 
@@ -262,22 +266,64 @@ impl TelescopeState {
         self.hdr_dirty = true;
     }
 
+    fn ensure_active_rgb_object_loaded(&mut self) {
+        match self.object_kind {
+            TelescopeObjectKind::BrightDisk | TelescopeObjectKind::Stars => {
+                self.disk_img.get_or_insert_with(|| generate_bright_disk(256));
+            }
+            TelescopeObjectKind::ResolutionTarget => {
+                self.target_img
+                    .get_or_insert_with(|| generate_resolution_target(256));
+            }
+            TelescopeObjectKind::Planet => match self.planet_preset {
+                PlanetPreset::Jupiter => {
+                    self.jupiter_img
+                        .get_or_insert_with(|| generate_jupiter_preset(512));
+                }
+                PlanetPreset::Mars => {
+                    self.mars_img
+                        .get_or_insert_with(|| generate_mars_preset(512));
+                }
+                PlanetPreset::Moon => {
+                    self.moon_img
+                        .get_or_insert_with(|| generate_moon_preset(512));
+                }
+                PlanetPreset::Custom => {
+                    if self.custom_img.is_none() {
+                        self.jupiter_img
+                            .get_or_insert_with(|| generate_jupiter_preset(512));
+                    }
+                }
+            },
+        }
+    }
+
     fn active_rgb_object(&self) -> (&RgbImageData, f64) {
         match self.object_kind {
-            TelescopeObjectKind::BrightDisk => (&self.disk_img, self.disk_theta_arcsec * ARCSEC_TO_RAD),
-            TelescopeObjectKind::ResolutionTarget => {
-                (&self.target_img, self.target_theta_arcsec * ARCSEC_TO_RAD)
-            }
+            TelescopeObjectKind::BrightDisk => (
+                self.disk_img.as_ref().expect("disk_img loaded"),
+                self.disk_theta_arcsec * ARCSEC_TO_RAD,
+            ),
+            TelescopeObjectKind::ResolutionTarget => (
+                self.target_img.as_ref().expect("target_img loaded"),
+                self.target_theta_arcsec * ARCSEC_TO_RAD,
+            ),
             TelescopeObjectKind::Planet => {
                 let img = match self.planet_preset {
-                    PlanetPreset::Jupiter => &self.jupiter_img,
-                    PlanetPreset::Mars => &self.mars_img,
-                    PlanetPreset::Moon => &self.moon_img,
-                    PlanetPreset::Custom => self.custom_img.as_ref().unwrap_or(&self.jupiter_img),
+                    PlanetPreset::Jupiter => self.jupiter_img.as_ref().expect("jupiter_img loaded"),
+                    PlanetPreset::Mars => self.mars_img.as_ref().expect("mars_img loaded"),
+                    PlanetPreset::Moon => self.moon_img.as_ref().expect("moon_img loaded"),
+                    PlanetPreset::Custom => self
+                        .custom_img
+                        .as_ref()
+                        .unwrap_or_else(|| self.jupiter_img.as_ref().expect("jupiter_img loaded")),
                 };
                 (img, self.planet_theta_arcsec * ARCSEC_TO_RAD)
             }
-            TelescopeObjectKind::Stars => (&self.disk_img, 10.0 * ARCSEC_TO_RAD),
+            TelescopeObjectKind::Stars => (
+                self.disk_img.as_ref().expect("disk_img loaded"),
+                10.0 * ARCSEC_TO_RAD,
+            ),
         }
     }
 
@@ -583,19 +629,31 @@ impl TelescopeState {
                     });
                     ui.horizontal(|ui| {
                         ui.label("Окуляр f_e (мм):");
-                        ui.add(
-                            egui::DragValue::new(&mut self.eyepiece_f_mm)
-                                .speed(0.2)
-                                .range(1.0..=200.0),
-                        )
-                        .on_hover_text("Фокусное расстояние окуляра (определяет увеличение Γ = z_focus / f_e)");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.eyepiece_f_mm)
+                                    .speed(0.2)
+                                    .range(1.0..=200.0),
+                            )
+                            .on_hover_text("Фокусное расстояние окуляра (определяет увеличение Γ = z_focus / f_e)")
+                            .changed()
+                            && self.show_eyepiece_mask
+                        {
+                            self.texture_dirty = true;
+                        }
                         ui.label("AFOV (°):");
-                        ui.add(
-                            egui::DragValue::new(&mut self.afov_deg)
-                                .speed(1.0)
-                                .range(20.0..=110.0),
-                        )
-                        .on_hover_text("Видимое поле зрения окуляра в градусах");
+                        if ui
+                            .add(
+                                egui::DragValue::new(&mut self.afov_deg)
+                                    .speed(1.0)
+                                    .range(20.0..=110.0),
+                            )
+                            .on_hover_text("Видимое поле зрения окуляра в градусах")
+                            .changed()
+                            && self.show_eyepiece_mask
+                        {
+                            self.texture_dirty = true;
+                        }
                     });
                     self.texture_dirty |= ui
                         .checkbox(&mut self.show_eyepiece_mask, "Окулярный вырез (круг)")
@@ -799,15 +857,23 @@ impl TelescopeState {
             });
 
         // Determine L3 grid step dx_grid satisfying Nyquist for the object / FOV
-        let fov_span_rad = match self.object_kind {
-            TelescopeObjectKind::BrightDisk => (1.5 * self.disk_theta_arcsec * ARCSEC_TO_RAD).max(2e-6),
-            TelescopeObjectKind::ResolutionTarget => {
-                (1.4 * self.target_theta_arcsec * ARCSEC_TO_RAD).max(2e-6)
-            }
-            TelescopeObjectKind::Planet => (1.4 * self.planet_theta_arcsec * ARCSEC_TO_RAD).max(2e-6),
-            TelescopeObjectKind::Stars => (2.0 * self.cam_half_rad).max(2e-6),
+        let dx_grid = if self.object_kind == TelescopeObjectKind::Stars {
+            (0.25 * lens.lambda_0 * z_focus / d_eff.max(1e-6)).max(1e-7)
+        } else {
+            let fov_span_rad = match self.object_kind {
+                TelescopeObjectKind::BrightDisk => {
+                    (1.5 * self.disk_theta_arcsec * ARCSEC_TO_RAD).max(2e-6)
+                }
+                TelescopeObjectKind::ResolutionTarget => {
+                    (1.4 * self.target_theta_arcsec * ARCSEC_TO_RAD).max(2e-6)
+                }
+                TelescopeObjectKind::Planet => {
+                    (1.4 * self.planet_theta_arcsec * ARCSEC_TO_RAD).max(2e-6)
+                }
+                TelescopeObjectKind::Stars => unreachable!(),
+            };
+            (z_focus * fov_span_rad / (N_OBJ_GRID as f64)).max(1e-8)
         };
-        let dx_grid = (z_focus * fov_span_rad / (N_OBJ_GRID as f64)).max(1e-8);
 
         let want_ideal = self.compare_ideal;
         let effective_lens: Lens = if want_ideal {
@@ -849,12 +915,17 @@ impl TelescopeState {
             false
         };
 
-        if !cache_ready && !gpu_throttled {
+        if cache_ready {
+            if self.active_job.as_ref().is_some_and(|(is_id, _)| *is_id == want_ideal) {
+                self.active_job = None;
+            }
+        } else if !gpu_throttled && self.failed_l3_key != Some(target_key) {
             let job_matches = self
                 .active_job
                 .as_ref()
                 .is_some_and(|(is_id, j)| *is_id == want_ideal && j.key == target_key);
             if !job_matches {
+                self.last_error = None;
                 let job = L3BuildJob::new(
                     target_key,
                     effective_lens,
@@ -901,7 +972,10 @@ impl TelescopeState {
 
                 if let Some(e) = had_err {
                     self.last_error = Some(e);
+                    self.failed_l3_key = Some(target_key);
                 } else if let Some(built) = built_opt {
+                    self.last_error = None;
+                    self.failed_l3_key = None;
                     if is_id {
                         self.l3_ideal = Some(built);
                     } else {
@@ -927,6 +1001,9 @@ impl TelescopeState {
         }
 
         // Recompute HDR XYZ buffer from L3 cache if dirty
+        if self.hdr_dirty && self.object_kind != TelescopeObjectKind::Stars {
+            self.ensure_active_rgb_object_loaded();
+        }
         let active_cache = if want_ideal {
             self.l3_ideal.as_ref()
         } else {
@@ -983,59 +1060,69 @@ impl TelescopeState {
         }
 
         // Rebuild texture if L4 parameters changed
-        if self.texture_dirty && !self.cached_hdr_xyz.is_empty() {
-            self.texture_dirty = false;
-            let disp_n = 512usize;
-            let disp_xyz = if self.object_kind == TelescopeObjectKind::Stars
-                && self.cached_hdr_w == disp_n
-                && (self.cached_hdr_half_rad - self.cam_half_rad).abs() < 1e-12
-                && (self.cached_hdr_cx_rad - self.cam_cx_rad).abs() < 1e-12
-                && (self.cached_hdr_cy_rad - self.cam_cy_rad).abs() < 1e-12
-            {
-                self.cached_hdr_xyz.clone()
-            } else {
-                resample_hdr_xyz(
-                    &self.cached_hdr_xyz,
-                    self.cached_hdr_w,
-                    self.cached_hdr_h,
-                    self.cached_hdr_cx_rad,
-                    self.cached_hdr_cy_rad,
-                    self.cached_hdr_half_rad,
-                    self.cam_cx_rad,
-                    self.cam_cy_rad,
-                    self.cam_half_rad,
-                    disp_n,
-                )
-            };
-            let eye_r = if self.show_eyepiece_mask {
-                let r_norm = (0.5 * tfov_rad / self.cam_half_rad.max(1e-9)).clamp(0.1, 1.0);
+        let disp_n = 512usize;
+        let build_display_image = |state: &Self| -> ColorImage {
+            let eye_r = if state.show_eyepiece_mask {
+                let r_norm = (0.5 * tfov_rad / state.cam_half_rad.max(1e-9)).clamp(0.1, 1.0);
                 Some(r_norm as f32)
             } else {
                 None
             };
-            let eff_exposure = if self.normalize_brightness {
-                let max_y = self
+            let eff_exposure = if state.normalize_brightness {
+                let max_y = state
                     .cached_hdr_xyz
                     .iter()
                     .map(|c| c[1])
                     .fold(0.0_f64, f64::max);
                 if max_y > 1e-18 {
-                    self.exposure / max_y
+                    state.exposure / max_y
                 } else {
-                    self.exposure
+                    state.exposure
                 }
             } else {
-                self.exposure
+                state.exposure
             };
-            let img = hdr_xyz_to_color_image(
-                disp_n,
-                disp_n,
-                &disp_xyz,
-                eff_exposure,
-                self.current_tonemap(),
-                eye_r,
-            );
-            self.last_color_image = Some(img.clone());
+            let direct_stars = state.object_kind == TelescopeObjectKind::Stars
+                && state.cached_hdr_w == disp_n
+                && (state.cached_hdr_half_rad - state.cam_half_rad).abs() < 1e-12
+                && (state.cached_hdr_cx_rad - state.cam_cx_rad).abs() < 1e-12
+                && (state.cached_hdr_cy_rad - state.cam_cy_rad).abs() < 1e-12;
+            if direct_stars {
+                hdr_xyz_to_color_image(
+                    disp_n,
+                    disp_n,
+                    &state.cached_hdr_xyz,
+                    eff_exposure,
+                    state.current_tonemap(),
+                    eye_r,
+                )
+            } else {
+                let disp_xyz = resample_hdr_xyz(
+                    &state.cached_hdr_xyz,
+                    state.cached_hdr_w,
+                    state.cached_hdr_h,
+                    state.cached_hdr_cx_rad,
+                    state.cached_hdr_cy_rad,
+                    state.cached_hdr_half_rad,
+                    state.cam_cx_rad,
+                    state.cam_cy_rad,
+                    state.cam_half_rad,
+                    disp_n,
+                );
+                hdr_xyz_to_color_image(
+                    disp_n,
+                    disp_n,
+                    &disp_xyz,
+                    eff_exposure,
+                    state.current_tonemap(),
+                    eye_r,
+                )
+            }
+        };
+
+        if self.texture_dirty && !self.cached_hdr_xyz.is_empty() {
+            self.texture_dirty = false;
+            let img = build_display_image(self);
             match &mut self.texture {
                 Some(tex) => tex.set(img, TextureOptions::LINEAR),
                 None => {
@@ -1118,7 +1205,7 @@ impl TelescopeState {
         });
 
         // Top-left PNG Save button over viewport
-        if self.last_color_image.is_some() && full_vp_rect.width() > 80.0 {
+        if !self.cached_hdr_xyz.is_empty() && full_vp_rect.width() > 80.0 {
             egui::Area::new(ui.scope_id().with("telescope_save_png_btn"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(full_vp_rect.left_top() + egui::vec2(10.0, 10.0))
@@ -1127,9 +1214,9 @@ impl TelescopeState {
                         .small_button("Сохранить")
                         .on_hover_text("Сохранить изображение телескопа без потерь в формате PNG")
                         .clicked()
-                        && let Some(img) = &self.last_color_image
                     {
-                        match save_color_image_png_dialog(img, "diffraction_telescope.png") {
+                        let img = build_display_image(self);
+                        match save_color_image_png_dialog(&img, "diffraction_telescope.png") {
                             Ok(Some(path)) => {
                                 self.save_status = Some((true, format!("Сохранено: {path}")));
                             }
@@ -1146,14 +1233,7 @@ impl TelescopeState {
             let lens_kind_label = if self.compare_ideal {
                 "Идеальная линза (эталон)"
             } else {
-                match lens.kind {
-                    crate::core::lens::LensKind::AmplitudeFzp => "Амплитудная ЗПФ",
-                    crate::core::lens::LensKind::PhaseFzp { .. } => "Фазовая ЗПФ",
-                    crate::core::lens::LensKind::PhotonSieve => "Фотонное сито",
-                    crate::core::lens::LensKind::Circle => "Круглая апертура",
-                    crate::core::lens::LensKind::Rect => "Прямоугольная апертура",
-                    crate::core::lens::LensKind::IdealLens => "Идеальная линза",
-                }
+                lens.kind.label()
             };
             let object_label = match self.object_kind {
                 TelescopeObjectKind::Planet => self.planet_preset.label().to_owned(),
@@ -1207,41 +1287,43 @@ fn resample_hdr_xyz(
     let inv_span = 1.0 / (2.0 * src_half);
     let dst_span = 2.0 * dst_half;
 
-    for iy in 0..dst_n {
-        let ty = (dst_cy - dst_half) + ((iy as f64) + 0.5) / (dst_n as f64) * dst_span;
-        let v = (ty - src_min_y) * inv_span;
-        if !(0.0..=1.0).contains(&v) {
-            continue;
-        }
-        let fy = v * ((h - 1) as f64);
-        let y0 = (fy.floor() as usize).min(h - 1);
-        let y1 = (y0 + 1).min(h - 1);
-        let wy = fy - (y0 as f64);
-
-        for ix in 0..dst_n {
-            let tx = (dst_cx - dst_half) + ((ix as f64) + 0.5) / (dst_n as f64) * dst_span;
-            let u = (tx - src_min_x) * inv_span;
-            if !(0.0..=1.0).contains(&u) {
-                continue;
+    out.par_chunks_mut(dst_n)
+        .enumerate()
+        .for_each(|(iy, out_row)| {
+            let ty = (dst_cy - dst_half) + ((iy as f64) + 0.5) / (dst_n as f64) * dst_span;
+            let v = (ty - src_min_y) * inv_span;
+            if !(0.0..=1.0).contains(&v) {
+                return;
             }
-            let fx = u * ((w - 1) as f64);
-            let x0 = (fx.floor() as usize).min(w - 1);
-            let x1 = (x0 + 1).min(w - 1);
-            let wx = fx - (x0 as f64);
+            let fy = v * ((h - 1) as f64);
+            let y0 = (fy.floor() as usize).min(h - 1);
+            let y1 = (y0 + 1).min(h - 1);
+            let wy = fy - (y0 as f64);
 
-            let c00 = src[y0 * w + x0];
-            let c10 = src[y0 * w + x1];
-            let c01 = src[y1 * w + x0];
-            let c11 = src[y1 * w + x1];
-            let mut acc = [0.0_f64; 3];
-            for k in 0..3 {
-                let top = c00[k] * (1.0 - wx) + c10[k] * wx;
-                let bot = c01[k] * (1.0 - wx) + c11[k] * wx;
-                acc[k] = top * (1.0 - wy) + bot * wy;
+            for (ix, out_cell) in out_row.iter_mut().enumerate() {
+                let tx = (dst_cx - dst_half) + ((ix as f64) + 0.5) / (dst_n as f64) * dst_span;
+                let u = (tx - src_min_x) * inv_span;
+                if !(0.0..=1.0).contains(&u) {
+                    continue;
+                }
+                let fx = u * ((w - 1) as f64);
+                let x0 = (fx.floor() as usize).min(w - 1);
+                let x1 = (x0 + 1).min(w - 1);
+                let wx = fx - (x0 as f64);
+
+                let c00 = src[y0 * w + x0];
+                let c10 = src[y0 * w + x1];
+                let c01 = src[y1 * w + x0];
+                let c11 = src[y1 * w + x1];
+                let mut acc = [0.0_f64; 3];
+                for k in 0..3 {
+                    let top = c00[k] * (1.0 - wx) + c10[k] * wx;
+                    let bot = c01[k] * (1.0 - wx) + c11[k] * wx;
+                    acc[k] = top * (1.0 - wy) + bot * wy;
+                }
+                *out_cell = acc;
             }
-            out[iy * dst_n + ix] = acc;
-        }
-    }
+        });
     out
 }
 

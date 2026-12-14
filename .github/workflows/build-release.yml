@@ -1,0 +1,115 @@
+name: Build Multi-Platform Release
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build-linux-x64:
+    runs-on: ubuntu-22.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install minimal Wayland/XKB build headers (no GTK3 runtime)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libxkbcommon-dev libwayland-dev
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare artifact and verify shared libraries
+        run: |
+          mkdir -p dist
+          cp target/release/diffraction_lab_rust dist/diffraction_lab_linux_x64
+          chmod +x dist/diffraction_lab_linux_x64
+          ldd dist/diffraction_lab_linux_x64 || true
+
+      - name: Upload Linux binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diffraction-lab-linux-x64
+          path: dist/diffraction_lab_linux_x64
+          if-no-files-found: error
+
+  build-macos-arm64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary (Apple Silicon)
+        run: cargo build --release --locked
+
+      - name: Prepare artifact and verify dylibs
+        run: |
+          mkdir -p dist
+          cp target/release/diffraction_lab_rust dist/diffraction_lab_macos_arm64
+          chmod +x dist/diffraction_lab_macos_arm64
+          otool -L dist/diffraction_lab_macos_arm64 || true
+
+      - name: Upload macOS ARM64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diffraction-lab-macos-arm64
+          path: dist/diffraction_lab_macos_arm64
+          if-no-files-found: error
+
+  build-macos-x64:
+    runs-on: macos-14
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable (x86_64-apple-darwin)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-apple-darwin
+
+      - name: Build release binary (macOS Intel)
+        run: cargo build --release --locked --target x86_64-apple-darwin
+
+      - name: Prepare artifact and verify dylibs
+        run: |
+          mkdir -p dist
+          cp target/x86_64-apple-darwin/release/diffraction_lab_rust dist/diffraction_lab_macos_x64
+          chmod +x dist/diffraction_lab_macos_x64
+          otool -L dist/diffraction_lab_macos_x64 || true
+
+      - name: Upload macOS x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diffraction-lab-macos-x64
+          path: dist/diffraction_lab_macos_x64
+          if-no-files-found: error
+
+  build-windows-x64:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Prepare artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\diffraction_lab_rust.exe dist\diffraction_lab_windows_x64.exe
+
+      - name: Upload Windows binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: diffraction-lab-windows-x64
+          path: dist/diffraction_lab_windows_x64.exe
+          if-no-files-found: error

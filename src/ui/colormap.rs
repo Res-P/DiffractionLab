@@ -211,7 +211,12 @@ pub fn field_to_color_image(
                     }
                     NormalizationMode::AbsoluteEye => {
                         let x = (intens * exposure).max(0.0);
-                        if mode == DisplayMode::Log {
+                        if !x.is_finite() {
+                            match palette {
+                                Palette::Grayscale | Palette::Wavelength => [1.0, 1.0, 1.0],
+                                Palette::Inferno => inferno_rgb(1.0),
+                            }
+                        } else if mode == DisplayMode::Log {
                             let t = ((1.0 + log_gamma * x).ln() / log_denom).clamp(0.0, 1.0) as f32;
                             match palette {
                                 Palette::Grayscale => [t, t, t],
@@ -252,6 +257,9 @@ pub fn field_to_color_image(
 
 /// Format a physical length in meters into readable units (`нм`, `мкм`, `мм`, `м`).
 pub fn format_length(meters: f64) -> String {
+    if !meters.is_finite() {
+        return "—".to_owned();
+    }
     let abs = meters.abs();
     if abs == 0.0 {
         "0 мкм".to_owned()
@@ -268,6 +276,9 @@ pub fn format_length(meters: f64) -> String {
 
 /// Format an angle in radians into arcseconds / arcminutes / degrees.
 pub fn format_angle(rad: f64) -> String {
+    if !rad.is_finite() {
+        return "—".to_owned();
+    }
     let arcsec = rad * (180.0 * 3600.0 / PI);
     if arcsec.abs() < 60.0 {
         format!("{arcsec:.2}\"")

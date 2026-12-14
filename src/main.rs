@@ -1,10 +1,16 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, OnceLock};
+use std::thread::ThreadId;
 
+use diffraction_lab_rust::gpu::{is_compute_capable, recommended_device_limits};
 use diffraction_lab_rust::ui::app::DiffractionApp;
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
+
+static MAIN_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
+static ERROR_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
 
 fn load_app_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../resources/icon.png")).ok()?;
@@ -19,6 +25,12 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn show_error_dialog(message: &str) {
     eprintln!("{message}");
+    let is_main = MAIN_THREAD_ID
+        .get()
+        .is_none_or(|&id| std::thread::current().id() == id);
+    if !is_main || ERROR_DIALOG_SHOWN.swap(true, Ordering::SeqCst) {
+        return;
+    }
     rfd::MessageDialog::new()
         .set_level(rfd::MessageLevel::Error)
         .set_title("DiffractionLab — Ошибка запуска")
@@ -36,10 +48,21 @@ fn select_adapter(
         .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)))
         .collect();
 
-    let pool: Vec<&wgpu::Adapter> = if compatible.is_empty() {
+    let surface_pool: Vec<&wgpu::Adapter> = if compatible.is_empty() {
         adapters.iter().collect()
     } else {
         compatible
+    };
+
+    let compute_pool: Vec<&wgpu::Adapter> = surface_pool
+        .iter()
+        .copied()
+        .filter(|a| is_compute_capable(a))
+        .collect();
+    let pool = if compute_pool.is_empty() {
+        surface_pool
+    } else {
+        compute_pool
     };
 
     let priority = if force_software {
@@ -60,8 +83,21 @@ fn select_adapter(
         ]
     };
 
+    let backend_rank = |b: wgpu::Backend| -> u8 {
+        match b {
+            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal => 0,
+            wgpu::Backend::BrowserWebGpu => 1,
+            wgpu::Backend::Gl => 2,
+            wgpu::Backend::Noop => 3,
+        }
+    };
+
     for kind in priority {
-        if let Some(adapter) = pool.iter().find(|a| a.get_info().device_type == kind) {
+        if let Some(adapter) = pool
+            .iter()
+            .filter(|a| a.get_info().device_type == kind)
+            .min_by_key(|a| backend_rank(a.get_info().backend))
+        {
             return Ok((*adapter).clone());
         }
     }
@@ -70,6 +106,18 @@ fn select_adapter(
 }
 
 fn main() {
+    let _ = MAIN_THREAD_ID.set(std::thread::current().id());
+
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("DiffractionLab {}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+    if args.iter().any(|a| a == "--help" || a == "-h") {
+        println!("DiffractionLab {}\nИспользование: diffraction_lab [--software] [--version]", env!("CARGO_PKG_VERSION"));
+        return;
+    }
+
     std::panic::set_hook(Box::new(|info| {
         let location = info
             .location()
@@ -89,7 +137,7 @@ fn main() {
 
     env_logger::init();
 
-    let force_software = std::env::args().any(|a| a == "--software");
+    let force_software = args.iter().any(|a| a == "--software");
 
     let mut viewport = egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]);
     if let Some(icon) = load_app_icon() {
@@ -110,8 +158,7 @@ fn main() {
             })),
             device_descriptor: Arc::new(|adapter| wgpu::DeviceDescriptor {
                 label: Some("diffraction_lab_device"),
-                required_limits: wgpu::Limits::downlevel_defaults()
-                    .using_resolution(adapter.limits()),
+                required_limits: recommended_device_limits(adapter),
                 ..Default::default()
             }),
         }),
@@ -128,8 +175,20 @@ fn main() {
     if let Err(err) = eframe::run_native(
         "DiffractionLab",
         options,
-        Box::new(|cc| Ok(Box::new(DiffractionApp::new(cc)))),
+        Box::new(|cc| Ok(Box::new(DiffractionApp::new(cc)?))),
     ) {
+        if !force_software
+            && std::env::var_os("DIFFRACTION_LAB_FALLBACK_TRIED").is_none()
+            && let Ok(exe) = std::env::current_exe()
+            && let Ok(mut child) = std::process::Command::new(exe)
+                .args(args.iter().skip(1))
+                .arg("--software")
+                .env("DIFFRACTION_LAB_FALLBACK_TRIED", "1")
+                .spawn()
+        {
+            let _ = child.wait();
+            return;
+        }
         show_error_dialog(&format!(
             "Не удалось инициализировать графический интерфейс:\n{err}\n\nПопробуйте обновить драйвер видеокарты или запустить программу с флагом --software."
         ));

@@ -11,18 +11,17 @@ use self::color::{display_spectral_xyz, planck_radiance};
 use self::objects::{RgbImageData, StarSpec, sample_object_spectral_layer};
 use self::psf_cache::{L3PsfCache, L3PsfEntry, TelescopeFilter, sample_1d_psf_linear};
 
-/// Convolve an `n_fft × n_fft` zero-padded spectral object layer with a precomputed `OTF`,
-/// returning the `n_obj × n_obj` non-negative spatial intensity slice.
-pub fn convolve_with_otf(
-    obj_padded: &[Complex64],
+/// Convolve an owned `n_fft × n_fft` zero-padded spectral object layer in place with `OTF`,
+/// returning the `n_obj × n_obj` non-negative spatial intensity slice without cloning the input.
+pub fn convolve_with_otf_inplace(
+    mut spec: Vec<Complex64>,
     otf: &[Complex64],
     n_fft: usize,
     n_obj: usize,
 ) -> Vec<f64> {
-    assert_eq!(obj_padded.len(), n_fft * n_fft);
+    assert_eq!(spec.len(), n_fft * n_fft);
     assert_eq!(otf.len(), n_fft * n_fft);
 
-    let mut spec = obj_padded.to_vec();
     fft_2d_inplace(&mut spec, n_fft, n_fft, false);
     for (s, &h) in spec.iter_mut().zip(otf.iter()) {
         *s *= h;
@@ -38,6 +37,17 @@ pub fn convolve_with_otf(
         }
     }
     out
+}
+
+/// Convolve an `n_fft × n_fft` zero-padded spectral object layer with a precomputed `OTF`,
+/// returning the `n_obj × n_obj` non-negative spatial intensity slice.
+pub fn convolve_with_otf(
+    obj_padded: &[Complex64],
+    otf: &[Complex64],
+    n_fft: usize,
+    n_obj: usize,
+) -> Vec<f64> {
+    convolve_with_otf_inplace(obj_padded.to_vec(), otf, n_fft, n_obj)
 }
 
 /// Render an extended RGB object (planet, Moon, disk, resolution target, custom image)
@@ -74,50 +84,61 @@ where
         .max(1e-12);
     let norm = 1.0 / total_photopic;
 
-    let partial_xyz: Vec<Vec<[f64; 3]>> = cache
+    let active_entries: Vec<&L3PsfEntry> = cache
         .entries
-        .par_iter()
-        .map(|entry| {
-            let l_nm = entry.lambda_m * 1e9;
-            let t_filt = filter.transmittance(l_nm);
-            if t_filt <= 0.0 {
-                return vec![[0.0, 0.0, 0.0]; n_obj * n_obj];
-            }
-            let ill = if (380.0..=780.0).contains(&l_nm) {
-                illuminant_fn(l_nm)
-            } else {
-                illuminant_fn(l_nm).max(1.0)
-            };
-            let padded = sample_object_spectral_layer(
-                obj_rgb,
-                n_obj,
-                n_fft,
-                obj_diameter_px,
-                l_nm,
-                ill,
-                t_filt,
-            );
-            let conv = convolve_with_otf(&padded, &entry.otf, n_fft, n_obj);
-            let cmf = display_spectral_xyz(l_nm);
-            let w = entry.delta_lambda_nm * norm;
-            let wx = cmf[0] * w;
-            let wy = cmf[1] * w;
-            let wz = cmf[2] * w;
-            conv.into_iter()
-                .map(|val| [val * wx, val * wy, val * wz])
-                .collect()
-        })
+        .iter()
+        .filter(|e| filter.transmittance(e.lambda_m * 1e9) > 0.0)
         .collect();
-
-    let mut xyz = vec![[0.0_f64; 3]; n_obj * n_obj];
-    for layer in partial_xyz {
-        for (acc, v) in xyz.iter_mut().zip(layer.iter()) {
-            acc[0] += v[0];
-            acc[1] += v[1];
-            acc[2] += v[2];
-        }
+    if active_entries.is_empty() {
+        return vec![[0.0_f64; 3]; n_obj * n_obj];
     }
-    xyz
+
+    active_entries
+        .par_iter()
+        .fold(
+            || vec![[0.0_f64; 3]; n_obj * n_obj],
+            |mut acc, entry| {
+                let l_nm = entry.lambda_m * 1e9;
+                let t_filt = filter.transmittance(l_nm);
+                let ill = if (380.0..=780.0).contains(&l_nm) {
+                    illuminant_fn(l_nm)
+                } else {
+                    illuminant_fn(l_nm).max(1.0)
+                };
+                let padded = sample_object_spectral_layer(
+                    obj_rgb,
+                    n_obj,
+                    n_fft,
+                    obj_diameter_px,
+                    l_nm,
+                    ill,
+                    t_filt,
+                );
+                let conv = convolve_with_otf_inplace(padded, &entry.otf, n_fft, n_obj);
+                let cmf = display_spectral_xyz(l_nm);
+                let w = entry.delta_lambda_nm * norm;
+                let wx = cmf[0] * w;
+                let wy = cmf[1] * w;
+                let wz = cmf[2] * w;
+                for (dst, val) in acc.iter_mut().zip(conv) {
+                    dst[0] += val * wx;
+                    dst[1] += val * wy;
+                    dst[2] += val * wz;
+                }
+                acc
+            },
+        )
+        .reduce(
+            || vec![[0.0_f64; 3]; n_obj * n_obj],
+            |mut a, b| {
+                for (dst, src) in a.iter_mut().zip(b.iter()) {
+                    dst[0] += src[0];
+                    dst[1] += src[1];
+                    dst[2] += src[2];
+                }
+                a
+            },
+        )
 }
 
 #[inline]
@@ -126,6 +147,9 @@ fn sample_entry_psf(entry: &L3PsfEntry, dx_m: f64, dy_m: f64) -> f64 {
         return sample_1d_psf_linear(prof, *rho_max, dx_m.hypot(dy_m));
     }
     if let Some((psf_2d, n_psf, dx_psf)) = &entry.psf_2d {
+        if *n_psf == 0 || *dx_psf <= 0.0 || !dx_psf.is_finite() || psf_2d.len() < (*n_psf) * (*n_psf) {
+            return 0.0;
+        }
         let half_px = (*n_psf / 2) as f64;
         let fx = dx_m / (*dx_psf) + half_px;
         let fy = dy_m / (*dx_psf) + half_px;
@@ -221,6 +245,43 @@ pub fn render_stars_xyz(
         (theta_y_max - theta_y_min) / ((height - 1) as f64)
     };
 
+    struct ActiveStarLayer<'a> {
+        entry: &'a L3PsfEntry,
+        z_k: f64,
+        star_weights_xyz: Vec<(f64, f64, [f64; 3])>,
+    }
+
+    let active_layers: Vec<ActiveStarLayer<'_>> = cache
+        .entries
+        .iter()
+        .enumerate()
+        .filter_map(|(k_idx, entry)| {
+            let l_nm = entry.lambda_m * 1e9;
+            let t_filt = filter.transmittance(l_nm);
+            if t_filt <= 0.0 {
+                return None;
+            }
+            let z_k = entry.z_plane;
+            let cmf = display_spectral_xyz(l_nm);
+            let dl = entry.delta_lambda_nm;
+            let star_weights_xyz = stars
+                .iter()
+                .enumerate()
+                .map(|(s_idx, st)| {
+                    let sx = -z_k * st.theta_x_rad;
+                    let sy = -z_k * st.theta_y_rad;
+                    let w = star_weights[s_idx][k_idx] * t_filt * dl * inv_peak;
+                    (sx, sy, [cmf[0] * w, cmf[1] * w, cmf[2] * w])
+                })
+                .collect();
+            Some(ActiveStarLayer {
+                entry,
+                z_k,
+                star_weights_xyz,
+            })
+        })
+        .collect();
+
     xyz.par_chunks_mut(width)
         .enumerate()
         .for_each(|(iy, row)| {
@@ -229,25 +290,14 @@ pub fn render_stars_xyz(
                 let tx = theta_x_min + (ix as f64) * dtx;
                 let mut acc = [0.0_f64; 3];
 
-                for (k_idx, entry) in cache.entries.iter().enumerate() {
-                    let l_nm = entry.lambda_m * 1e9;
-                    let t_filt = filter.transmittance(l_nm);
-                    if t_filt <= 0.0 {
-                        continue;
-                    }
-                    let z_k = entry.z_plane;
-                    let px = -z_k * tx;
-                    let py = -z_k * ty;
-                    let cmf = display_spectral_xyz(l_nm);
-                    let dl = entry.delta_lambda_nm;
-                    for (s_idx, st) in stars.iter().enumerate() {
-                        let sx = -z_k * st.theta_x_rad;
-                        let sy = -z_k * st.theta_y_rad;
-                        let psf_val = sample_entry_psf(entry, px - sx, py - sy) * inv_peak;
-                        let w = star_weights[s_idx][k_idx] * t_filt * dl * psf_val;
-                        acc[0] += cmf[0] * w;
-                        acc[1] += cmf[1] * w;
-                        acc[2] += cmf[2] * w;
+                for layer in &active_layers {
+                    let px = -layer.z_k * tx;
+                    let py = -layer.z_k * ty;
+                    for &(sx, sy, w_xyz) in &layer.star_weights_xyz {
+                        let psf_val = sample_entry_psf(layer.entry, px - sx, py - sy);
+                        acc[0] += w_xyz[0] * psf_val;
+                        acc[1] += w_xyz[1] * psf_val;
+                        acc[2] += w_xyz[2] * psf_val;
                     }
                 }
                 *cell = acc;

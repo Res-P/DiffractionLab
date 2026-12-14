@@ -49,6 +49,10 @@ impl SourceMask {
                     scale: (2.0 / (lambda * self.z_src)).sqrt(),
                 },
                 SourceMaskShape::Circle { radius } => {
+                    let nf_mask = (radius * radius) / (lambda * self.z_src).max(1e-30);
+                    if nf_mask > 1e4 {
+                        return PreparedSourceMask::HardCircle { radius };
+                    }
                     let r_max = max_lens_radius.max(1e-6) * 1.05;
                     let n_samples = 2048usize;
                     let k = 2.0 * PI / lambda;
@@ -144,7 +148,7 @@ impl PreparedSourceMask {
                 let pos = (r / *r_max) * ((n - 1) as f64);
                 let i1 = (pos.floor() as usize).min(n - 2);
                 let t = pos - (i1 as f64);
-                let i0 = i1.saturating_sub(1);
+                let i0 = if i1 == 0 { 1 } else { i1 - 1 };
                 let i2 = i1 + 1;
                 let i3 = (i1 + 2).min(n - 1);
                 let p0 = profile[i0];
@@ -272,6 +276,13 @@ impl Source {
                 theta_x,
                 theta_y,
             } => {
+                if theta_x == 0.0 && theta_y == 0.0 {
+                    return IncidentSample {
+                        field: Complex64::new(amplitude, 0.0),
+                        alpha: 0.0,
+                        beta: 0.0,
+                    };
+                }
                 let alpha = theta_x.sin();
                 let beta = theta_y.sin();
                 let phase = k * (alpha * xi + beta * eta);
@@ -290,12 +301,13 @@ impl Source {
                 let dx = xi - x_s;
                 let dy = eta - y_s;
                 let (r_s, dr_s) = delta_r(dx * dx + dy * dy, z_s);
-                let mag = amplitude * (z_s / r_s);
+                let inv_r = 1.0 / r_s.max(1e-12);
+                let mag = amplitude * (z_s * inv_r);
                 let phase = k * dr_s;
                 IncidentSample {
                     field: Complex64::from_polar(mag, phase),
-                    alpha: dx / r_s,
-                    beta: dy / r_s,
+                    alpha: dx * inv_r,
+                    beta: dy * inv_r,
                 }
             }
             Self::Gaussian {
@@ -305,16 +317,17 @@ impl Source {
                 x_s,
                 y_s,
             } => {
-                let z_r = PI * waist * waist / lambda;
+                let waist_eff = waist.max(1e-12);
+                let z_r = (PI * waist_eff * waist_eff / lambda).max(1e-18);
                 let ratio = z_0 / z_r;
-                let w_z = waist * (1.0 + ratio * ratio).sqrt();
+                let w_z = (waist_eff * (1.0 + ratio * ratio).sqrt()).max(1e-12);
                 let inv_rc = z_0 / (z_0 * z_0 + z_r * z_r);
                 let gouy = ratio.atan();
 
                 let dx = xi - x_s;
                 let dy = eta - y_s;
                 let rho_sq = dx * dx + dy * dy;
-                let mag = amplitude * (waist / w_z) * (-rho_sq / (w_z * w_z)).exp();
+                let mag = amplitude * (waist_eff / w_z) * (-rho_sq / (w_z * w_z)).exp();
                 let phase = 0.5 * k * rho_sq * inv_rc - gouy;
                 IncidentSample {
                     field: Complex64::from_polar(mag, phase),
@@ -364,19 +377,19 @@ impl Source {
                 y_s,
                 z_s,
             } if x_s == 0.0 && y_s == 0.0 => {
-                PI * amplitude * amplitude * z_s * z_s * (1.0 + (radius * radius) / (z_s * z_s)).ln()
+                let z_eff = z_s.abs().max(1e-12);
+                PI * amplitude * amplitude * z_eff * z_eff * ((radius * radius) / (z_eff * z_eff)).ln_1p()
             }
             Self::Gaussian {
                 amplitude,
                 waist,
-                z_0,
+                z_0: _,
                 x_s,
                 y_s,
             } if x_s == 0.0 && y_s == 0.0 => {
                 let (_, w_z, _, _) = self.gaussian_params(lambda).unwrap();
-                let _ = (waist, z_0);
                 let p_total = 0.5 * PI * amplitude * amplitude * waist * waist;
-                p_total * (1.0 - (-2.0 * radius * radius / (w_z * w_z)).exp())
+                p_total * (-((-2.0 * radius * radius / (w_z * w_z)).exp_m1()))
             }
             _ => {
                 // Off-axis spherical or Gaussian: 2D polar quadrature
