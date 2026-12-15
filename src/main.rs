@@ -1,16 +1,40 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+use std::future::Future;
+use std::pin::pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::thread::ThreadId;
+use std::task::{Context, Poll, Wake, Waker};
+use std::thread::{self, Thread, ThreadId};
 
-use diffraction_lab_rust::gpu::{is_compute_capable, recommended_device_limits};
+struct ThreadWaker(Thread);
+
+impl Wake for ThreadWaker {
+    fn wake(self: Arc<Self>) {
+        self.0.unpark();
+    }
+}
+
+fn block_on<F: Future>(future: F) -> F::Output {
+    let waker = Waker::from(Arc::new(ThreadWaker(thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    let mut future = pin!(future);
+    loop {
+        match future.as_mut().poll(&mut cx) {
+            Poll::Ready(val) => return val,
+            Poll::Pending => thread::park(),
+        }
+    }
+}
+
+use diffraction_lab_rust::gpu::{GpuDiffractionEngine, is_compute_capable, recommended_device_limits};
 use diffraction_lab_rust::ui::app::DiffractionApp;
 use eframe::egui;
 use eframe::egui_wgpu::{self, wgpu};
 
 static MAIN_THREAD_ID: OnceLock<ThreadId> = OnceLock::new();
 static ERROR_DIALOG_SHOWN: AtomicBool = AtomicBool::new(false);
+static SUPPRESS_PANIC_DIALOG: AtomicBool = AtomicBool::new(false);
 
 fn load_app_icon() -> Option<egui::IconData> {
     let img = image::load_from_memory(include_bytes!("../resources/icon.png")).ok()?;
@@ -25,6 +49,9 @@ fn load_app_icon() -> Option<egui::IconData> {
 
 fn show_error_dialog(message: &str) {
     eprintln!("{message}");
+    if SUPPRESS_PANIC_DIALOG.load(Ordering::SeqCst) {
+        return;
+    }
     let is_main = MAIN_THREAD_ID
         .get()
         .is_none_or(|&id| std::thread::current().id() == id);
@@ -84,11 +111,22 @@ fn select_adapter(
     };
 
     let backend_rank = |b: wgpu::Backend| -> u8 {
-        match b {
-            wgpu::Backend::Vulkan | wgpu::Backend::Dx12 | wgpu::Backend::Metal => 0,
-            wgpu::Backend::BrowserWebGpu => 1,
-            wgpu::Backend::Gl => 2,
-            wgpu::Backend::Noop => 3,
+        if cfg!(target_os = "windows") {
+            match b {
+                wgpu::Backend::Dx12 => 0,
+                wgpu::Backend::Vulkan => 1,
+                wgpu::Backend::Metal | wgpu::Backend::BrowserWebGpu => 2,
+                wgpu::Backend::Gl => 3,
+                wgpu::Backend::Noop => 4,
+            }
+        } else {
+            match b {
+                wgpu::Backend::Vulkan | wgpu::Backend::Metal => 0,
+                wgpu::Backend::Dx12 => 1,
+                wgpu::Backend::BrowserWebGpu => 2,
+                wgpu::Backend::Gl => 3,
+                wgpu::Backend::Noop => 4,
+            }
         }
     };
 
@@ -137,7 +175,43 @@ fn main() {
 
     env_logger::init();
 
-    let force_software = args.iter().any(|a| a == "--software");
+    let mut force_software = args.iter().any(|a| a == "--software");
+
+    // Pre-flight probe: on Windows 10 / older iGPUs, verify the selected hardware adapter can
+    // actually create a device and compile compute pipelines before opening the main window.
+    if !force_software {
+        let probe_ok = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> bool {
+            let instance =
+                wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env());
+            let adapters = block_on(instance.enumerate_adapters(wgpu::Backends::all()));
+            let Ok(adapter) = select_adapter(&adapters, None, false) else {
+                return false;
+            };
+            let info = adapter.get_info();
+            if info.device_type == wgpu::DeviceType::Cpu {
+                return true;
+            }
+            let Ok((device, queue)) = block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("diffraction_lab_probe_device"),
+                required_limits: recommended_device_limits(&adapter),
+                ..Default::default()
+            })) else {
+                return false;
+            };
+            GpuDiffractionEngine::new_with_device_type(
+                Arc::new(device),
+                Arc::new(queue),
+                info.device_type,
+            )
+            .is_ok()
+        }))
+        .unwrap_or(false);
+
+        if !probe_ok {
+            log::warn!("Hardware GPU pre-flight probe failed; switching to --software");
+            force_software = true;
+        }
+    }
 
     let mut viewport = egui::ViewportBuilder::default().with_inner_size([1280.0, 800.0]);
     if let Some(icon) = load_app_icon() {
@@ -172,21 +246,47 @@ fn main() {
         ..Default::default()
     };
 
-    if let Err(err) = eframe::run_native(
-        "DiffractionLab",
-        options,
-        Box::new(|cc| Ok(Box::new(DiffractionApp::new(cc)?))),
-    ) {
-        if !force_software
-            && std::env::var_os("DIFFRACTION_LAB_FALLBACK_TRIED").is_none()
+    let can_fallback =
+        !force_software && std::env::var_os("DIFFRACTION_LAB_FALLBACK_TRIED").is_none();
+    if can_fallback {
+        SUPPRESS_PANIC_DIALOG.store(true, Ordering::SeqCst);
+    }
+
+    let run_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        eframe::run_native(
+            "DiffractionLab",
+            options,
+            Box::new(|cc| Ok(Box::new(DiffractionApp::new(cc)?))),
+        )
+    }));
+
+    SUPPRESS_PANIC_DIALOG.store(false, Ordering::SeqCst);
+
+    let err_msg: Option<String> = match run_res {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(payload) => {
+            let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                "Неизвестная ошибка при инициализации GPU".to_owned()
+            };
+            Some(msg)
+        }
+    };
+
+    if let Some(err) = err_msg {
+        if can_fallback
             && let Ok(exe) = std::env::current_exe()
-            && let Ok(mut child) = std::process::Command::new(exe)
+            && std::process::Command::new(exe)
                 .args(args.iter().skip(1))
                 .arg("--software")
                 .env("DIFFRACTION_LAB_FALLBACK_TRIED", "1")
                 .spawn()
+                .is_ok()
         {
-            let _ = child.wait();
             return;
         }
         show_error_dialog(&format!(
